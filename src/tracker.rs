@@ -179,15 +179,17 @@ impl VisualTracker {
                 self.params.fill_hole_area,
             )?;
 
-            if det.iou_score >= self.params.assoc_iou_threshold
-                && (det.bbox.x1 - det.bbox.x0) > 1.0
-                && (det.bbox.y1 - det.bbox.y0) > 1.0
-            {
-                masklet.last_bbox = det.bbox;
-                masklet.last_mask_w = det.mask.width;
-                masklet.last_mask_h = det.mask.height;
-                masklet.last_centroid =
-                    mask_centroid(&det.mask.data, det.mask.width as usize, det.mask.height as usize);
+            if det.iou_score >= self.params.assoc_iou_threshold {
+                if (det.bbox.x1 - det.bbox.x0) > 1.0 && (det.bbox.y1 - det.bbox.y0) > 1.0 {
+                    masklet.last_bbox = det.bbox;
+                    masklet.last_mask_w = det.mask.width;
+                    masklet.last_mask_h = det.mask.height;
+                    masklet.last_centroid = mask_centroid(
+                        &det.mask.data,
+                        det.mask.width as usize,
+                        det.mask.height as usize,
+                    );
+                }
                 masklet.last_iou = det.iou_score;
                 masklet.frames_since_seen = 0;
 
