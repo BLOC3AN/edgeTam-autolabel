@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
 use edgetam::{BoundingBox, MaskCropper, OsNetInt8};
@@ -13,7 +15,6 @@ fn test_mask_cropper_and_osnet_int8_cpu() {
     }
     let dyn_img = DynamicImage::ImageRgb8(rgb);
 
-    // Mask: half foreground, half background
     let mut mask = vec![0u8; 64 * 64];
     for y in 16..48 {
         for x in 16..32 {
@@ -41,8 +42,15 @@ fn test_mask_cropper_and_osnet_int8_cpu() {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn test_osnet_int8_cuda_gpu3() {
+fn test_real_osnet_weights_cuda_gpu3() {
     let device = Device::new_cuda(0).expect("CUDA device 0 (mapped via CUDA_VISIBLE_DEVICES=3)");
+    let weights_path = Path::new("./models/osnet_x0_25.safetensors");
+    let osnet = if weights_path.exists() {
+        OsNetInt8::from_safetensors(weights_path, &device).expect("load real osnet_x0_25.safetensors")
+    } else {
+        OsNetInt8::from_var_builder(VarBuilder::zeros(DType::F32, &device)).expect("zero osnet")
+    };
+
     let rgb = RgbImage::new(64, 64);
     let dyn_img = DynamicImage::ImageRgb8(rgb);
     let mask = vec![255u8; 64 * 64];
@@ -55,9 +63,6 @@ fn test_osnet_int8_cuda_gpu3() {
     let (crop, _) =
         MaskCropper::extract_masked_crop(&dyn_img, &bbox, &mask, 64, 64, 128, 256, &device)
             .expect("extract_masked_crop CUDA");
-
-    let vb = VarBuilder::zeros(DType::F32, &device);
-    let osnet = OsNetInt8::from_var_builder(vb).expect("build OsNetInt8 CUDA");
     let emb = osnet.forward(&crop).expect("osnet forward CUDA");
     assert_eq!(emb.dims(), &[1, 512]);
 }

@@ -16,14 +16,16 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, FindSimilarParams, MaskCropper,
-    OsNetInt8, Point, PvsParams, SlicParams, SlicSegmenter, VisualTrackParams,
+    AutoLabelParams, BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine,
+    FindSimilarParams, MaskCropper, OneShotAutoLabeler, OsNetInt8, Point, PvsParams,
+    SlicParams, SlicSegmenter, VisualTrackParams,
 };
 
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Mutex<EdgeTamEngine>>,
     osnet: Arc<OsNetInt8>,
+    autolabeler: Arc<Mutex<OneShotAutoLabeler>>,
 }
 
 struct ApiError(StatusCode, String);
@@ -318,6 +320,95 @@ async fn reid_extract(
     }))
 }
 
+
+#[derive(Deserialize)]
+struct AutoLabelEnrollRequest {
+    image_base64: String,
+    exemplar_box: BoundingBox,
+    params: Option<AutoLabelParams>,
+}
+
+#[derive(Serialize)]
+struct AutoLabelEnrollResponse {
+    gallery_size: usize,
+    exemplar_detection: DetectionDto,
+    latency_ms: f64,
+}
+
+#[derive(Deserialize)]
+struct AutoLabelPredictRequest {
+    image_base64: String,
+}
+
+#[derive(Serialize)]
+struct AutoLabelMatchDto {
+    detection: DetectionDto,
+    s_fpn: f32,
+    s_reid: f32,
+    s_final: f32,
+}
+
+#[derive(Serialize)]
+struct AutoLabelPredictResponse {
+    matches: Vec<AutoLabelMatchDto>,
+    gallery_size: usize,
+    latency_ms: f64,
+}
+
+async fn autolabel_enroll(
+    State(state): State<AppState>,
+    Json(req): Json<AutoLabelEnrollRequest>,
+) -> Result<Json<AutoLabelEnrollResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let dyn_img = image::load_from_memory(&img_bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
+
+    let mut eng = state.engine.lock().await;
+    let mut al = state.autolabeler.lock().await;
+    if let Some(p) = req.params {
+        al.params = p;
+    }
+    let det = al.enroll(&mut eng, &state.osnet, &dyn_img, req.exemplar_box)?;
+    let dto = to_dto(&det)?;
+
+    Ok(Json(AutoLabelEnrollResponse {
+        gallery_size: al.gallery.len(),
+        exemplar_detection: dto,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn autolabel_predict(
+    State(state): State<AppState>,
+    Json(req): Json<AutoLabelPredictRequest>,
+) -> Result<Json<AutoLabelPredictResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let dyn_img = image::load_from_memory(&img_bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
+
+    let eng = state.engine.lock().await;
+    let mut al = state.autolabeler.lock().await;
+    let items = al.predict_image(&eng, &state.osnet, &dyn_img)?;
+
+    let mut matches = Vec::with_capacity(items.len());
+    for m in items {
+        matches.push(AutoLabelMatchDto {
+            detection: to_dto(&m.detection)?,
+            s_fpn: m.s_fpn,
+            s_reid: m.s_reid,
+            s_final: m.s_final,
+        });
+    }
+
+    Ok(Json(AutoLabelPredictResponse {
+        matches,
+        gallery_size: al.gallery.len(),
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let eng = state.engine.lock().await;
     Json(HealthResponse {
@@ -440,6 +531,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         engine: Arc::new(Mutex::new(engine)),
         osnet: Arc::new(osnet),
+        autolabeler: Arc::new(Mutex::new(OneShotAutoLabeler::new(AutoLabelParams::default()))),
     };
 
     let app = Router::new()
@@ -451,6 +543,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/slic", post(slic_segment))
         .route("/find_similar", post(find_similar))
         .route("/reid/extract", post(reid_extract))
+        .route("/autolabel/enroll", post(autolabel_enroll))
+        .route("/autolabel/predict", post(autolabel_predict))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 

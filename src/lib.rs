@@ -1,3 +1,4 @@
+pub mod autolabel;
 pub mod config;
 pub mod engine;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod slic;
 pub mod tracker;
 pub mod types;
 
+pub use autolabel::{AutoLabelMatch, AutoLabelParams, ExemplarSignature, OneShotAutoLabeler};
 pub use config::EdgeTamConfig;
 pub use engine::EdgeTamEngine;
 pub use error::{EdgeTamError, Result};
