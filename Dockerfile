@@ -41,6 +41,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     EDGETAM_GPU_INDEX=0 \
     EDGETAM_IMG_SIZE=640 \
     EDGETAM_MODEL_PATH=/app/models/edgetam.safetensors \
+    DINOV3_MODEL_PATH=/app/models/dinov3_vits16.safetensors \
     OSNET_MODEL_PATH=/app/models/osnet_x0_25.safetensors \
     SESSION_TTL_SECS=1800 \
     RUST_LOG=info

@@ -7,6 +7,7 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
+use crate::dinov3::DinoV3VitS16;
 use crate::engine::EdgeTamEngine;
 use crate::error::{EdgeTamError, Result};
 use crate::osnet::{MaskCropper, OsNetInt8};
@@ -48,15 +49,15 @@ impl Default for AutoLabelParams {
             l1_max_candidates: 8,
 
             // Layer 2: strict verification against original ref exemplar
-            l2_min_fpn_cosine: 0.65,
-            l2_min_reid_cosine: 0.58,
-            l2_accept_threshold: 0.68,
+            l2_min_fpn_cosine: 0.55,
+            l2_min_reid_cosine: 0.52,
+            l2_accept_threshold: 0.65,
             l2_relative_margin: 0.08,
             min_iou_score: 0.45,
             min_obj_score: 0.35,
             nms_iou_threshold: 0.40,
-            w_fpn: 0.40,
-            w_reid: 0.45,
+            w_fpn: 0.50,
+            w_reid: 0.35,
             w_scale: 0.15,
         }
     }
@@ -343,16 +344,17 @@ impl OneShotAutoLabeler {
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
         let fpn_feats = model.encode_image(&input_t)?;
-        self.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, exemplar_box_px)
+        self.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, &fpn_feats[2], exemplar_box_px)
     }
 
-    /// Enroll 1 exemplar using pre-encoded `fpn_feats` (avoids re-running RepViT+FPN for multi-object enroll).
+    /// Enroll 1 exemplar using pre-encoded `fpn_feats` and `dense_feat` (DINOv3 patch map or `fpn_feats[2]`).
     pub fn enroll_with_feats(
         &mut self,
         model: &crate::model::EdgeTamModel,
         osnet: &OsNetInt8,
         dyn_img: &DynamicImage,
         fpn_feats: &[Tensor],
+        dense_feat: &Tensor,
         exemplar_box_px: BoundingBox,
     ) -> Result<Detection> {
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
@@ -381,7 +383,7 @@ impl OneShotAutoLabeler {
             y1: det.bbox.y1 * ih / det.mask.height as f32,
         };
 
-        let (nr, d, h, w) = Self::normalized_fpn_grid(&fpn_feats[2])?;
+        let (nr, d, h, w) = Self::normalized_fpn_grid(dense_feat)?;
         let norm_box = BoundingBox {
             x0: tight_px.x0 / iw,
             y0: tight_px.y0 / ih,
@@ -443,16 +445,17 @@ impl OneShotAutoLabeler {
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
         let fpn_feats = model.encode_image(&input_t)?;
-        self.predict_with_feats(model, osnet, dyn_img, &fpn_feats, 0)
+        self.predict_with_feats(model, osnet, dyn_img, &fpn_feats, &fpn_feats[2], 0)
     }
 
-    /// Predict matching objects for `object_id` using pre-encoded `fpn_feats` (shared across objects).
+    /// Predict matching objects for `object_id` using pre-encoded `fpn_feats` and `dense_feat` (DINOv3 or FPN).
     pub fn predict_with_feats(
         &self,
         model: &crate::model::EdgeTamModel,
         osnet: &OsNetInt8,
         dyn_img: &DynamicImage,
         fpn_feats: &[Tensor],
+        dense_feat: &Tensor,
         object_id: usize,
     ) -> Result<Vec<AutoLabelMatch>> {
         if self.gallery.is_empty() {
@@ -465,7 +468,7 @@ impl OneShotAutoLabeler {
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let img_sz = model.hparams.img_size as f32;
 
-        let (nr, d, h, w) = Self::normalized_fpn_grid(&fpn_feats[2])?;
+        let (nr, d, h, w) = Self::normalized_fpn_grid(dense_feat)?;
         let wh = w * h;
 
         // ── LAYER 1: High-recall candidate discovery against original ref ──
@@ -789,12 +792,13 @@ impl AutoLabelSessionManager {
         self.sessions.remove(session_id).is_some()
     }
 
-    /// Enroll one or more `(object_id, bbox)` exemplars on the same image with a single RepViT+FPN encode.
+    /// Enroll one or more `(object_id, bbox)` exemplars on the same image with a single EdgeTAM + DINOv3 encode.
     pub fn enroll_batch(
         &mut self,
         session_id: &str,
         engine: &EdgeTamEngine,
         osnet: &OsNetInt8,
+        dinov3: Option<&DinoV3VitS16>,
         dyn_img: &DynamicImage,
         exemplars: &[(usize, BoundingBox)],
         params: Option<AutoLabelParams>,
@@ -811,6 +815,11 @@ impl AutoLabelSessionManager {
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
         let fpn_feats = model.encode_image(&input_t)?;
+        let dino_grid = match dinov3 {
+            Some(d) => Some(d.forward_patch_map(&input_t)?),
+            None => None,
+        };
+        let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
 
         let session = self
             .sessions
@@ -827,7 +836,8 @@ impl AutoLabelSessionManager {
             if let Some(ref p) = params {
                 labeler.params = p.clone();
             }
-            let mut det = labeler.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, bbox)?;
+            let mut det =
+                labeler.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, dense_feat, bbox)?;
             det.instance_id = Some(obj_id);
             det.mask.instance_id = Some(obj_id);
             results.push((obj_id, det));
@@ -835,13 +845,14 @@ impl AutoLabelSessionManager {
         Ok(results)
     }
 
-    /// Predict all (or selected) `object_id`s in `session_id` with a SINGLE RepViT+FPN encode,
+    /// Predict all (or selected) `object_id`s in `session_id` with a SINGLE EdgeTAM + DINOv3 encode,
     /// then resolve cross-object overlaps by keeping the higher `s_final`.
     pub fn predict_session(
         &mut self,
         session_id: &str,
         engine: &EdgeTamEngine,
         osnet: &OsNetInt8,
+        dinov3: Option<&DinoV3VitS16>,
         dyn_img: &DynamicImage,
         object_ids: Option<&[usize]>,
     ) -> Result<Vec<AutoLabelMatch>> {
@@ -862,6 +873,11 @@ impl AutoLabelSessionManager {
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
         let fpn_feats = model.encode_image(&input_t)?;
+        let dino_grid = match dinov3 {
+            Some(d) => Some(d.forward_patch_map(&input_t)?),
+            None => None,
+        };
+        let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
 
         let target_ids: Vec<usize> = match object_ids {
             Some(ids) if !ids.is_empty() => ids
@@ -879,8 +895,14 @@ impl AutoLabelSessionManager {
         let mut all_matches = Vec::new();
         for obj_id in target_ids {
             if let Some(labeler) = session.labelers.get(&obj_id) {
-                let mut items =
-                    labeler.predict_with_feats(model, osnet, dyn_img, &fpn_feats, obj_id)?;
+                let mut items = labeler.predict_with_feats(
+                    model,
+                    osnet,
+                    dyn_img,
+                    &fpn_feats,
+                    dense_feat,
+                    obj_id,
+                )?;
                 for m in &mut items {
                     m.detection.instance_id = Some(obj_id);
                     m.detection.mask.instance_id = Some(obj_id);

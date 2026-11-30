@@ -1,5 +1,6 @@
 pub mod autolabel;
 pub mod config;
+pub mod dinov3;
 pub mod engine;
 pub mod error;
 pub mod model;
@@ -11,6 +12,7 @@ pub mod types;
 
 pub use autolabel::{AutoLabelMatch, AutoLabelParams, AutoLabelSession, AutoLabelSessionManager, ExemplarSignature, OneShotAutoLabeler};
 pub use config::EdgeTamConfig;
+pub use dinov3::{DinoV3Config, DinoV3VitS16};
 pub use engine::EdgeTamEngine;
 pub use error::{EdgeTamError, Result};
 pub use osnet::{MaskCropper, OsNetInt8, QuantizedConv2d};

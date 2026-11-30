@@ -16,15 +16,16 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    AutoLabelParams, AutoLabelSessionManager, BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine,
-    FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams, SlicParams, SlicSegmenter,
-    VisualTrackParams,
+    AutoLabelParams, AutoLabelSessionManager, BoundingBox, Detection, DinoV3VitS16, EdgeTamConfig,
+    EdgeTamEngine, FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams, SlicParams,
+    SlicSegmenter, VisualTrackParams,
 };
 
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Mutex<EdgeTamEngine>>,
     osnet: Arc<OsNetInt8>,
+    dinov3: Option<Arc<DinoV3VitS16>>,
     sessions: Arc<Mutex<AutoLabelSessionManager>>,
 }
 
@@ -49,6 +50,7 @@ struct HealthResponse {
     status: &'static str,
     device: String,
     model_loaded: bool,
+    dinov3_loaded: bool,
     img_size: usize,
     active_sessions: usize,
 }
@@ -264,6 +266,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         device: format!("{:?}", eng.device),
         model_loaded: eng.model.is_some(),
+        dinov3_loaded: state.dinov3.is_some(),
         img_size: eng.config.img_size,
         active_sessions,
     })
@@ -511,6 +514,7 @@ async fn autolabel_enroll(
         &req.session_id,
         &eng,
         &state.osnet,
+        state.dinov3.as_deref(),
         &dyn_img,
         &pairs,
         req.params,
@@ -548,6 +552,7 @@ async fn autolabel_predict(
         &req.session_id,
         &eng,
         &state.osnet,
+        state.dinov3.as_deref(),
         &dyn_img,
         req.object_ids.as_deref(),
     )?;
@@ -630,6 +635,21 @@ async fn main() -> anyhow::Result<()> {
         ))?
     };
 
+    let dinov3 = match &engine.config.dinov3_model_path {
+        Some(path) if path.exists() => Some(Arc::new(DinoV3VitS16::load(path, &engine.device)?)),
+        Some(path) => {
+            tracing::warn!(
+                path = %path.display(),
+                "DINOv3 weights not found; autolabel will fall back to EdgeTAM FPN features"
+            );
+            None
+        }
+        None => {
+            info!("DINOV3_MODEL_PATH empty; autolabel using EdgeTAM FPN features");
+            None
+        }
+    };
+
     let sessions = Arc::new(Mutex::new(AutoLabelSessionManager::new()));
     {
         let sessions_bg = Arc::clone(&sessions);
@@ -648,6 +668,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         engine: Arc::new(Mutex::new(engine)),
         osnet: Arc::new(osnet),
+        dinov3,
         sessions,
     };
 
