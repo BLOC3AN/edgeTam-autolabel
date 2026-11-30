@@ -39,17 +39,17 @@ impl Default for AutoLabelParams {
     fn default() -> Self {
         Self {
             // Layer 1: wide open for high recall across all frames
-            peak_ratio: 0.42,
-            flood_ratio: 0.35,
+            peak_ratio: 0.55,
+            flood_ratio: 0.50,
             l1_min_fpn_cosine: 0.45,
             l1_min_area_ratio: 0.25,
             l1_max_area_ratio: 5.0,
             l1_max_candidates: 8,
 
             // Layer 2: strict verification against original ref exemplar
-            l2_min_fpn_cosine: 0.68,
-            l2_min_reid_cosine: 0.62,
-            l2_accept_threshold: 0.72,
+            l2_min_fpn_cosine: 0.65,
+            l2_min_reid_cosine: 0.58,
+            l2_accept_threshold: 0.68,
             l2_relative_margin: 0.08,
             min_iou_score: 0.45,
             min_obj_score: 0.35,
