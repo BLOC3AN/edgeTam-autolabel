@@ -730,18 +730,17 @@ impl OneShotAutoLabeler {
                 let cx1 = (cand_box.x1 / sx_to_px).ceil().clamp(1.0, sw as f32) as u32;
                 let cy1 = (cand_box.y1 / sy_to_px).ceil().clamp(1.0, sh as f32) as u32;
 
-                // Collect unique superpixels intersecting cand_box and find local max score
+                // Collect superpixels whose center lies inside cand_box (prevents straddling bg superpixels
+                // from pulling the snapped box outward) and find local max score.
                 let mut touched = Vec::new();
                 let mut local_max = 0.0f32;
                 for id in 0..n_sp {
                     if sp_count[id] == 0 {
                         continue;
                     }
-                    if sp_max_x[id] < cx0
-                        || sp_min_x[id] >= cx1
-                        || sp_max_y[id] < cy0
-                        || sp_min_y[id] >= cy1
-                    {
+                    let sp_cx = (sp_min_x[id] + sp_max_x[id]) / 2;
+                    let sp_cy = (sp_min_y[id] + sp_max_y[id]) / 2;
+                    if sp_cx < cx0 || sp_cx >= cx1 || sp_cy < cy0 || sp_cy >= cy1 {
                         continue;
                     }
                     if sp_mean[id] > local_max {
@@ -754,7 +753,7 @@ impl OneShotAutoLabeler {
                     return (cand_box, l1_cos);
                 }
 
-                let thr = 0.40 * local_max;
+                let thr = 0.50 * local_max;
                 let (mut bx0, mut by0, mut bx1, mut by1) = (sw, sh, 0u32, 0u32);
                 let mut kept_any = false;
                 for id in touched {
@@ -770,11 +769,13 @@ impl OneShotAutoLabeler {
                     return (cand_box, l1_cos);
                 }
 
+                let pad_x = (cand_box.x1 - cand_box.x0) * 0.10;
+                let pad_y = (cand_box.y1 - cand_box.y0) * 0.10;
                 let snapped = BoundingBox {
-                    x0: (bx0 as f32 * sx_to_px).clamp(0.0, iw),
-                    y0: (by0 as f32 * sy_to_px).clamp(0.0, ih),
-                    x1: (bx1 as f32 * sx_to_px).clamp(0.0, iw),
-                    y1: (by1 as f32 * sy_to_px).clamp(0.0, ih),
+                    x0: (bx0 as f32 * sx_to_px).clamp((cand_box.x0 - pad_x).max(0.0), iw),
+                    y0: (by0 as f32 * sy_to_px).clamp((cand_box.y0 - pad_y).max(0.0), ih),
+                    x1: (bx1 as f32 * sx_to_px).clamp(0.0, (cand_box.x1 + pad_x).min(iw)),
+                    y1: (by1 as f32 * sy_to_px).clamp(0.0, (cand_box.y1 + pad_y).min(ih)),
                 };
                 let orig_area = ((cand_box.x1 - cand_box.x0).max(1.0))
                     * ((cand_box.y1 - cand_box.y0).max(1.0));
