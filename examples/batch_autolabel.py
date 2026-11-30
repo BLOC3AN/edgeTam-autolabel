@@ -89,6 +89,43 @@ def select_exemplar_box(img_path: Path) -> Optional[Tuple[float, float, float, f
     return (float(x), float(y), float(x + w), float(y + h))
 
 
+def draw_matches(
+    mat: np.ndarray,
+    matches: List[dict],
+    img_name: str,
+    idx: int,
+    total: int,
+    gallery_size: int,
+    latency_ms: float,
+) -> np.ndarray:
+    vis = mat.copy()
+    h, w = vis.shape[:2]
+    for m in matches:
+        det = m["detection"]
+        mw, mh = int(det["mask_width"]), int(det["mask_height"])
+        mask_png = base64.b64decode(det["mask_png_base64"])
+        mask_small = cv2.imdecode(np.frombuffer(mask_png, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if mask_small is not None:
+            mask_full = cv2.resize(mask_small, (w, h), interpolation=cv2.INTER_NEAREST)
+            overlay = vis.copy()
+            overlay[mask_full > 0] = (0, 220, 80)
+            vis = cv2.addWeighted(overlay, 0.35, vis, 0.65, 0)
+
+        b = det["bbox"]
+        x0 = int(round(b["x0"] * w / float(mw)))
+        y0 = int(round(b["y0"] * h / float(mh)))
+        x1 = int(round(b["x1"] * w / float(mw)))
+        y1 = int(round(b["y1"] * h / float(mh)))
+        cv2.rectangle(vis, (x0, y0), (x1, y1), (0, 255, 100), 2)
+        label = f"s={m['s_final']:.2f} (fpn={m['s_fpn']:.2f}, reid={m['s_reid']:.2f})"
+        cv2.putText(vis, label, (x0, max(y0 - 6, 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 100), 2, cv2.LINE_AA)
+
+    header = f"[{idx}/{total}] {img_name} | matches={len(matches)} | gallery={gallery_size} | {latency_ms:.0f}ms (q: stop)"
+    cv2.rectangle(vis, (0, 0), (w, 30), (20, 20, 20), -1)
+    cv2.putText(vis, header, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+    return vis
+
+
 def write_yolo_boxes(
     out_path: Path,
     matches: List[dict],
@@ -131,6 +168,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("./labels"))
     parser.add_argument("--ref-index", type=int, default=0, help="Index of image to select exemplar")
     parser.add_argument("--class-id", type=int, default=0)
+    parser.add_argument("--no-gui", action="store_true", help="Disable live OpenCV preview window")
     parser.add_argument("--server-url", default=default_url)
     args = parser.parse_args()
 
@@ -159,6 +197,10 @@ def main() -> int:
 
     total_boxes = 0
     labeled_images = 0
+    preview_win = "EdgeTAM One-Shot AutoLabel Live Preview"
+    if not args.no_gui:
+        cv2.namedWindow(preview_win, cv2.WINDOW_NORMAL)
+
     for idx, img_path in enumerate(images, start=1):
         raw = img_path.read_bytes()
         mat = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -171,15 +213,27 @@ def main() -> int:
         if n_written > 0:
             labeled_images += 1
             total_boxes += n_written
+        lat = res.get("latency_ms", 0.0)
+        gal = res.get("gallery_size", 1)
         logging.info(
             "[%d/%d] %s -> %d matches (gallery=%d, %.1f ms)",
             idx,
             len(images),
             img_path.name,
             n_written,
-            res.get("gallery_size", 1),
-            res.get("latency_ms", 0.0),
+            gal,
+            lat,
         )
+        if not args.no_gui:
+            vis = draw_matches(mat, matches, img_path.name, idx, len(images), gal, lat)
+            cv2.imshow(preview_win, vis)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                logging.info("Stopped early by user.")
+                break
+
+    if not args.no_gui:
+        cv2.destroyAllWindows()
 
     logging.info("Done! Labeled %d/%d images (%d total boxes) -> %s", labeled_images, len(images), total_boxes, args.out_dir)
     return 0
