@@ -111,6 +111,7 @@ def select_video_exemplars(
             neg_pts.setdefault(active_id, []).append((float(cx), float(cy)))
 
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
     cv2.setMouseCallback(win, on_mouse)
 
     while True:
@@ -334,6 +335,7 @@ class VideoAutoLabelRunner:
             preview_win = f"EdgeTAM Video ({mode}: {video_path.name})"
             if not self.args.no_gui:
                 cv2.namedWindow(preview_win, cv2.WINDOW_NORMAL)
+                cv2.setWindowProperty(preview_win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
             cur_idx = start_frame
             processed = 0
