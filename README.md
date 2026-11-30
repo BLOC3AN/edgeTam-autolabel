@@ -60,7 +60,7 @@ Key variables:
 - `CUDA_VISIBLE_DEVICES=3` (pin to a specific GPU)
 - `CUDA_HOME=/usr/local/cuda-12.2` (match host NVIDIA driver)
 - `EDGETAM_DEVICE=cuda` (`cuda` or `cpu`)
-- `EDGETAM_IMG_SIZE=640`
+- `EDGETAM_IMG_SIZE=1024`
 - `EDGETAM_MODEL_PATH=./models/edgetam.safetensors`
 - `DINOV3_MODEL_PATH=./models/dinov3_vits16.safetensors`
 - `SERVER_HOST=127.0.0.1`

@@ -33,7 +33,7 @@ impl EdgeTamConfig {
             .parse::<usize>()
             .map_err(|e| EdgeTamError::Config(format!("invalid EDGETAM_GPU_INDEX: {e}")))?;
         let img_size = env::var("EDGETAM_IMG_SIZE")
-            .unwrap_or_else(|_| "640".to_string())
+            .unwrap_or_else(|_| "1024".to_string())
             .parse::<usize>()
             .map_err(|e| EdgeTamError::Config(format!("invalid EDGETAM_IMG_SIZE: {e}")))?;
         let model_path = PathBuf::from(

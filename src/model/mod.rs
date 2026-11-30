@@ -54,7 +54,7 @@ pub struct EdgeTamHyperParams {
 impl Default for EdgeTamHyperParams {
     fn default() -> Self {
         Self {
-            img_size: 640,
+            img_size: 1024,
             neck_dim: 256,
             repvit_stages: vec![2, 2, 14, 2],
             repvit_channels: vec![48, 96, 192, 384],
