@@ -85,6 +85,20 @@ struct SegmentResponse {
 }
 
 #[derive(Deserialize)]
+struct TrackInitRequest {
+    image_base64: String,
+    #[serde(default)]
+    exemplars: Vec<ExemplarItem>,
+    #[serde(default)]
+    pos_points: Vec<Point>,
+    #[serde(default)]
+    neg_points: Vec<Point>,
+    bbox: Option<BoundingBox>,
+    #[serde(default)]
+    multimask: bool,
+}
+
+#[derive(Deserialize)]
 struct PropagateRequest {
     image_base64: String,
 }
@@ -311,25 +325,47 @@ async fn segment(
 
 async fn track_init(
     State(state): State<AppState>,
-    Json(req): Json<SegmentRequest>,
+    Json(req): Json<TrackInitRequest>,
 ) -> Result<Json<SegmentResponse>, ApiError> {
     let t0 = Instant::now();
     let img_bytes = decode_image_b64(&req.image_base64)?;
-    let pvs = PvsParams {
-        pos_points: req.pos_points,
-        neg_points: req.neg_points,
-        bbox: req.bbox,
-        multimask: req.multimask,
-    };
 
     let mut eng = state.engine.lock().await;
     eng.init_tracker(VisualTrackParams::default());
     eng.encode_image_bytes(&img_bytes)?;
-    let det = eng.tracker_add_instance(&pvs)?;
-    let dto = to_dto(&det)?;
+
+    let mut detections = Vec::new();
+    if !req.exemplars.is_empty() {
+        for item in req.exemplars {
+            let pvs = PvsParams {
+                pos_points: item.pos_points,
+                neg_points: item.neg_points,
+                bbox: Some(item.bbox),
+                multimask: req.multimask,
+            };
+            let mut det = eng.tracker_add_instance(&pvs)?;
+            if let Some(tracker) = eng.tracker.as_mut() {
+                if let Some(last) = tracker.masklets.last_mut() {
+                    last.instance_id = item.object_id;
+                }
+            }
+            det.instance_id = Some(item.object_id);
+            det.mask.instance_id = Some(item.object_id);
+            detections.push(to_dto(&det)?);
+        }
+    } else {
+        let pvs = PvsParams {
+            pos_points: req.pos_points,
+            neg_points: req.neg_points,
+            bbox: req.bbox,
+            multimask: req.multimask,
+        };
+        let det = eng.tracker_add_instance(&pvs)?;
+        detections.push(to_dto(&det)?);
+    }
 
     Ok(Json(SegmentResponse {
-        detections: vec![dto],
+        detections,
         latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }))
 }

@@ -209,28 +209,36 @@ class VideoAutoLabelRunner:
         health = self.client._request("GET", "/health")
         return float(health.get("img_size", 1024))
 
-    def _track_init(self, img_bytes: bytes, exemplar: dict, frame_w: int, frame_h: int) -> dict:
+    def _track_init(self, img_bytes: bytes, exemplars: List[dict], frame_w: int, frame_h: int) -> dict:
         img_sz = self._get_img_size()
         sx = img_sz / float(frame_w)
         sy = img_sz / float(frame_h)
-        b = exemplar["bbox"]
+        scaled = []
+        for ex in exemplars:
+            b = ex["bbox"]
+            scaled.append(
+                {
+                    "object_id": ex["object_id"],
+                    "bbox": {
+                        "x0": b["x0"] * sx,
+                        "y0": b["y0"] * sy,
+                        "x1": b["x1"] * sx,
+                        "y1": b["y1"] * sy,
+                    },
+                    "pos_points": [
+                        {"x": p["x"] * sx, "y": p["y"] * sy} for p in ex.get("pos_points", [])
+                    ],
+                    "neg_points": [
+                        {"x": p["x"] * sx, "y": p["y"] * sy} for p in ex.get("neg_points", [])
+                    ],
+                }
+            )
         return self.client._request(
             "POST",
             "/track/init",
             {
                 "image_base64": base64.b64encode(img_bytes).decode("ascii"),
-                "bbox": {
-                    "x0": b["x0"] * sx,
-                    "y0": b["y0"] * sy,
-                    "x1": b["x1"] * sx,
-                    "y1": b["y1"] * sy,
-                },
-                "pos_points": [
-                    {"x": p["x"] * sx, "y": p["y"] * sy} for p in exemplar.get("pos_points", [])
-                ],
-                "neg_points": [
-                    {"x": p["x"] * sx, "y": p["y"] * sy} for p in exemplar.get("neg_points", [])
-                ],
+                "exemplars": scaled,
             },
         )
 
@@ -303,9 +311,10 @@ class VideoAutoLabelRunner:
         try:
             ref_jpg = encode_jpg(ref_frame, self.args.jpeg_quality)
             if mode == "track":
-                init_res = self._track_init(ref_jpg, exemplars[0], w, h)
+                init_res = self._track_init(ref_jpg, exemplars, w, h)
                 logging.info(
-                    "Tracker initialized at frame %d (%.1f ms)",
+                    "Tracker initialized %d object(s) at frame %d (%.1f ms)",
+                    len(init_res.get("detections", [])),
                     ref_idx,
                     init_res.get("latency_ms", 0.0),
                 )
@@ -344,7 +353,7 @@ class VideoAutoLabelRunner:
                     res = self._track_propagate(jpg)
                     matches = [
                         {
-                            "object_id": exemplars[0]["object_id"],
+                            "object_id": int(d.get("instance_id", 0)),
                             "detection": d,
                             "s_fpn": d.get("iou_score", 0.0),
                             "s_reid": d.get("score", 0.0),
