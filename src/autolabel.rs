@@ -10,45 +10,53 @@ use crate::engine::EdgeTamEngine;
 use crate::error::{EdgeTamError, Result};
 use crate::osnet::{MaskCropper, OsNetInt8};
 use crate::similar::SimilarFinder;
-use crate::types::{BoundingBox, Detection, PvsParams};
+use crate::types::{BoundingBox, Detection, Mask, Point, PvsParams};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoLabelParams {
+    // ── Layer 1: High-recall proposal thresholds ─────────────────────────
     pub peak_ratio: f32,
     pub flood_ratio: f32,
-    pub min_fpn_cosine: f32,
-    pub min_reid_cosine: f32,
-    pub accept_threshold: f32,
-    pub high_conf_threshold: f32,
-    pub max_gallery_size: usize,
-    pub nms_iou_threshold: f32,
+    pub l1_min_fpn_cosine: f32,
+    pub l1_min_area_ratio: f32,
+    pub l1_max_area_ratio: f32,
+    pub l1_max_candidates: usize,
+
+    // ── Layer 2: Strict ref verification & tight-box refinement ──────────
+    pub l2_min_fpn_cosine: f32,
+    pub l2_min_reid_cosine: f32,
+    pub l2_accept_threshold: f32,
+    pub l2_relative_margin: f32,
     pub min_iou_score: f32,
     pub min_obj_score: f32,
-    pub max_area_ratio: f32,
-    pub min_area_ratio: f32,
+    pub nms_iou_threshold: f32,
     pub w_fpn: f32,
     pub w_reid: f32,
-    pub w_iou: f32,
+    pub w_scale: f32,
 }
 
 impl Default for AutoLabelParams {
     fn default() -> Self {
         Self {
-            peak_ratio: 0.50,
-            flood_ratio: 0.40,
-            min_fpn_cosine: 0.58,
-            min_reid_cosine: 0.48,
-            accept_threshold: 0.60,
-            high_conf_threshold: 0.80,
-            max_gallery_size: 8,
-            nms_iou_threshold: 0.45,
-            min_iou_score: 0.40,
+            // Layer 1: wide open for high recall across all frames
+            peak_ratio: 0.42,
+            flood_ratio: 0.35,
+            l1_min_fpn_cosine: 0.45,
+            l1_min_area_ratio: 0.25,
+            l1_max_area_ratio: 5.0,
+            l1_max_candidates: 8,
+
+            // Layer 2: strict verification against original ref exemplar
+            l2_min_fpn_cosine: 0.68,
+            l2_min_reid_cosine: 0.62,
+            l2_accept_threshold: 0.72,
+            l2_relative_margin: 0.08,
+            min_iou_score: 0.45,
             min_obj_score: 0.35,
-            max_area_ratio: 4.5,
-            min_area_ratio: 0.35,
+            nms_iou_threshold: 0.40,
             w_fpn: 0.40,
             w_reid: 0.45,
-            w_iou: 0.15,
+            w_scale: 0.15,
         }
     }
 }
@@ -94,7 +102,9 @@ impl Ord for HeapNode {
     }
 }
 
-/// One-shot dataset AutoLabel engine combining EdgeTAM mask feature-mapping + OSNet INT8 Re-ID.
+/// 2-Layer One-Shot AutoLabeler:
+/// - Layer 1: High-recall dynamic-peak + watershed proposals + coarse PVS snap.
+/// - Layer 2: Tight-box PVS refinement (largest component + centroid) + strict OSNet/FPN ref verification.
 #[derive(Debug)]
 pub struct OneShotAutoLabeler {
     pub params: AutoLabelParams,
@@ -113,7 +123,6 @@ impl OneShotAutoLabeler {
         self.gallery.clear();
     }
 
-    /// Extract L2-normalized FPN spatial vectors `[H * W * D]` and `(D, H, W)`.
     fn normalized_fpn_grid(feat_bchw: &Tensor) -> Result<(Vec<f32>, usize, usize, usize)> {
         let (b, d, h, w) = feat_bchw.dims4()?;
         if b != 1 || d == 0 || h == 0 || w == 0 {
@@ -204,48 +213,90 @@ impl OneShotAutoLabeler {
         a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
     }
 
-    /// Pick the decoder mask (among the 4 SAM mask heads) that best matches `target_box_px` in `[0..iw, 0..ih]`.
+    /// Keep only the largest foreground connected component in `mask` and return its tight bbox + centroid.
+    fn keep_largest_component(mask: &mut [u8], w: usize, h: usize) -> (BoundingBox, Option<(f32, f32)>) {
+        let mut visited = vec![false; w * h];
+        let mut best_comp: Vec<usize> = Vec::new();
+        let mut queue = Vec::new();
+
+        for start in 0..(w * h) {
+            if visited[start] || mask[start] == 0 {
+                continue;
+            }
+            visited[start] = true;
+            queue.clear();
+            queue.push(start);
+            let mut head = 0;
+            while head < queue.len() {
+                let idx = queue[head];
+                head += 1;
+                let x = idx % w;
+                let y = idx / w;
+                let nbrs = [
+                    (x > 0).then(|| idx - 1),
+                    (x + 1 < w).then(|| idx + 1),
+                    (y > 0).then(|| idx - w),
+                    (y + 1 < h).then(|| idx + w),
+                ];
+                for n in nbrs.into_iter().flatten() {
+                    if !visited[n] && mask[n] > 0 {
+                        visited[n] = true;
+                        queue.push(n);
+                    }
+                }
+            }
+            if queue.len() > best_comp.len() {
+                best_comp = queue.clone();
+            }
+        }
+
+        mask.fill(0);
+        if best_comp.is_empty() {
+            return (BoundingBox::default(), None);
+        }
+
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+        let (mut sum_x, mut sum_y) = (0.0f64, 0.0f64);
+        for &idx in &best_comp {
+            mask[idx] = 255;
+            let x = idx % w;
+            let y = idx / w;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            sum_x += x as f64;
+            sum_y += y as f64;
+        }
+        let n = best_comp.len() as f64;
+        let bbox = BoundingBox {
+            x0: min_x as f32,
+            y0: min_y as f32,
+            x1: (max_x + 1) as f32,
+            y1: (max_y + 1) as f32,
+        };
+        (bbox, Some(((sum_x / n) as f32, (sum_y / n) as f32)))
+    }
+
     fn select_mask_for_box(
         dec_out: &crate::model::mask_decoder::SamDecoderOutput,
         target_box_px: &BoundingBox,
         iw: f32,
         ih: f32,
-        fill_hole_area: usize,
-    ) -> Result<Detection> {
+    ) -> Result<(Detection, Option<(f32, f32)>)> {
         let ious = dec_out.iou_pred.squeeze(0)?.to_vec1::<f32>()?;
         let obj_logit = dec_out.obj_score.flatten_all()?.to_vec1::<f32>()?[0];
         let obj_score = 1.0 / (1.0 + (-obj_logit).exp());
         let (_, n_masks, mh, mw) = dec_out.masks.dims4()?;
 
         let mut best_score = f32::NEG_INFINITY;
-        let mut best_det: Option<Detection> = None;
+        let mut best_res: Option<(Detection, Option<(f32, f32)>)> = None;
 
         for m in 0..n_masks {
             let logits = dec_out.masks.narrow(1, m, 1)?.flatten_all()?.to_vec1::<f32>()?;
-            let bin_mask: Vec<u8> = logits.iter().map(|&v| if v > 0.0 { 255 } else { 0 }).collect();
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (mw, mh, 0usize, 0usize);
-            let mut has_fg = false;
-            for (p, &val) in bin_mask.iter().enumerate() {
-                if val > 0 {
-                    let y = p / mw;
-                    let x = p % mw;
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                    has_fg = true;
-                }
-            }
-            let mask_bbox = if has_fg {
-                BoundingBox {
-                    x0: min_x as f32,
-                    y0: min_y as f32,
-                    x1: (max_x + 1) as f32,
-                    y1: (max_y + 1) as f32,
-                }
-            } else {
-                BoundingBox::default()
-            };
+            let mut bin_mask: Vec<u8> = logits.iter().map(|&v| if v > 0.0 { 255 } else { 0 }).collect();
+            let (mask_bbox, centroid) = Self::keep_largest_component(&mut bin_mask, mw, mh);
+
             let px_bbox = BoundingBox {
                 x0: mask_bbox.x0 * iw / mw as f32,
                 y0: mask_bbox.y0 * ih / mh as f32,
@@ -256,12 +307,12 @@ impl OneShotAutoLabeler {
             let combined = 0.7 * box_match + 0.3 * ious[m];
             if combined > best_score {
                 best_score = combined;
-                best_det = Some(Detection {
+                let det = Detection {
                     bbox: mask_bbox,
                     score: ious[m] * obj_score,
                     iou_score: ious[m],
                     instance_id: Some(0),
-                    mask: crate::types::Mask {
+                    mask: Mask {
                         width: mw as u32,
                         height: mh as u32,
                         iou_score: ious[m],
@@ -269,11 +320,11 @@ impl OneShotAutoLabeler {
                         instance_id: Some(0),
                         data: bin_mask,
                     },
-                });
+                };
+                best_res = Some((det, centroid));
             }
         }
-        let _ = fill_hole_area;
-        best_det.ok_or_else(|| EdgeTamError::InvalidState("no masks in decoder output".into()))
+        best_res.ok_or_else(|| EdgeTamError::InvalidState("no masks in decoder output".into()))
     }
 
     /// Enroll 1 exemplar object from `dyn_img` + `exemplar_box_px` (original image pixel coords).
@@ -306,14 +357,22 @@ impl OneShotAutoLabeler {
             multimask: false,
         };
         let dec_out = model.segment_pvs(&fpn_feats, &pvs)?;
-        let det = Self::select_mask_for_box(&dec_out, &exemplar_box_px, iw, ih, 16)?;
+        let (det, _) = Self::select_mask_for_box(&dec_out, &exemplar_box_px, iw, ih)?;
+
+        // Use the tight mask bbox in pixel coordinates for clean OSNet crop & geometry profile
+        let tight_px = BoundingBox {
+            x0: det.bbox.x0 * iw / det.mask.width as f32,
+            y0: det.bbox.y0 * ih / det.mask.height as f32,
+            x1: det.bbox.x1 * iw / det.mask.width as f32,
+            y1: det.bbox.y1 * ih / det.mask.height as f32,
+        };
 
         let (nr, d, h, w) = Self::normalized_fpn_grid(&fpn_feats[2])?;
         let norm_box = BoundingBox {
-            x0: exemplar_box_px.x0 / iw,
-            y0: exemplar_box_px.y0 / ih,
-            x1: exemplar_box_px.x1 / iw,
-            y1: exemplar_box_px.y1 / ih,
+            x0: tight_px.x0 / iw,
+            y0: tight_px.y0 / ih,
+            x1: tight_px.x1 / iw,
+            y1: tight_px.y1 / ih,
         };
         let proto_fpn = Self::mask_mapped_fpn_proto(
             &nr,
@@ -328,7 +387,7 @@ impl OneShotAutoLabeler {
 
         let (crop_t, _) = MaskCropper::extract_masked_crop(
             dyn_img,
-            &exemplar_box_px,
+            &tight_px,
             &det.mask.data,
             det.mask.width,
             det.mask.height,
@@ -336,13 +395,10 @@ impl OneShotAutoLabeler {
             osnet.input_h,
             &osnet.device,
         )?;
-        let proto_reid = osnet
-            .forward(&crop_t)?
-            .squeeze(0)?
-            .to_vec1::<f32>()?;
+        let proto_reid = osnet.forward(&crop_t)?.squeeze(0)?.to_vec1::<f32>()?;
 
-        let w_norm = (exemplar_box_px.x1 - exemplar_box_px.x0).max(1.0) / iw;
-        let h_norm = (exemplar_box_px.y1 - exemplar_box_px.y0).max(1.0) / ih;
+        let w_norm = (tight_px.x1 - tight_px.x0).max(1.0) / iw;
+        let h_norm = (tight_px.y1 - tight_px.y0).max(1.0) / ih;
         let area_norm = w_norm * h_norm;
 
         self.gallery.clear();
@@ -354,11 +410,13 @@ impl OneShotAutoLabeler {
             h_norm,
         });
 
-        info!(iou = det.iou_score, area_norm, "enrolled exemplar signature");
+        info!(iou = det.iou_score, w_norm, h_norm, "enrolled ref exemplar signature");
         Ok(det)
     }
 
-    /// Discover, snap, verify, and label matching objects in a target image (continuous or discrete).
+    /// 2-Layer Cascade prediction:
+    /// - Layer 1: Wide-threshold dynamic-peak + watershed proposals.
+    /// - Layer 2: Tight-box PVS refinement (largest component + centroid) + strict ref OSNet/FPN verification.
     pub fn predict_image(
         &mut self,
         engine: &EdgeTamEngine,
@@ -371,6 +429,7 @@ impl OneShotAutoLabeler {
             ));
         }
 
+        let ref_sig = &self.gallery[0];
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
         let model = engine
@@ -383,27 +442,20 @@ impl OneShotAutoLabeler {
         let (nr, d, h, w) = Self::normalized_fpn_grid(&fpn_feats[2])?;
         let wh = w * h;
 
-        // 1. Cross-image cosine heatmap (max across gallery prototypes)
+        // ── LAYER 1: High-recall candidate discovery against original ref ──
         let mut heat = vec![0.0f32; wh];
         let mut hmax = 0.0f32;
         for idx in 0..wh {
             let off = idx * d;
-            let mut best_cos = -1.0f32;
-            for sig in &self.gallery {
-                let c = Self::cosine(&nr[off..off + d], &sig.proto_fpn);
-                if c > best_cos {
-                    best_cos = c;
-                }
-            }
-            heat[idx] = best_cos;
-            if best_cos > hmax {
-                hmax = best_cos;
+            let c = Self::cosine(&nr[off..off + d], &ref_sig.proto_fpn);
+            heat[idx] = c;
+            if c > hmax {
+                hmax = c;
             }
         }
 
-        // 2. Scale-adaptive dynamic peak detection based on exemplar size on FPN grid
-        let rx = ((self.gallery[0].w_norm * w as f32 * 0.45).round() as isize).max(3);
-        let ry = ((self.gallery[0].h_norm * h as f32 * 0.45).round() as isize).max(3);
+        let rx = ((ref_sig.w_norm * w as f32 * 0.45).round() as isize).max(3);
+        let ry = ((ref_sig.h_norm * h as f32 * 0.45).round() as isize).max(3);
         let mut peaks = Vec::new();
         let peak_thr = self.params.peak_ratio * hmax;
         for y in 0..h {
@@ -438,7 +490,6 @@ impl OneShotAutoLabeler {
             }
         }
 
-        // 3. Priority-flood watershed
         let mut comp = vec![-1i32; wh];
         let mut pq = BinaryHeap::new();
         for (i, &(px, py)) in peaks.iter().enumerate() {
@@ -474,8 +525,7 @@ impl OneShotAutoLabeler {
             }
         }
 
-        // 4. Candidate boxes in pixel coordinates
-        let mut cands: Vec<BoundingBox> = Vec::new();
+        let mut l1_cands: Vec<(BoundingBox, f32)> = Vec::new();
         let mut lsum = vec![0.0f32; d];
         for li in 0..peaks.len() {
             lsum.fill(0.0);
@@ -501,41 +551,71 @@ impl OneShotAutoLabeler {
             }
             let s = lsum.iter().map(|&v| v * v).sum::<f32>().sqrt() + 1e-6;
             let layer_vec: Vec<f32> = lsum.iter().map(|&v| v / s).collect();
-            let best_cos = self
-                .gallery
-                .iter()
-                .map(|sig| Self::cosine(&layer_vec, &sig.proto_fpn))
-                .fold(-1.0f32, f32::max);
-            if best_cos < self.params.min_fpn_cosine {
+            let cos_ref = Self::cosine(&layer_vec, &ref_sig.proto_fpn);
+            if cos_ref < self.params.l1_min_fpn_cosine {
                 continue;
             }
-            cands.push(BoundingBox {
-                x0: x0 as f32 * iw / w as f32,
-                y0: y0 as f32 * ih / h as f32,
-                x1: (x1 + 1) as f32 * iw / w as f32,
-                y1: (y1 + 1) as f32 * ih / h as f32,
-            });
+            l1_cands.push((
+                BoundingBox {
+                    x0: x0 as f32 * iw / w as f32,
+                    y0: y0 as f32 * ih / h as f32,
+                    x1: (x1 + 1) as f32 * iw / w as f32,
+                    y1: (y1 + 1) as f32 * ih / h as f32,
+                },
+                cos_ref,
+            ));
         }
 
-        // 5. Snap via PVS + Mask-mapped FPN + Mask-filtered OSNet INT8 verification
-        let ref_area = self.gallery[0].area_norm;
-        let mut accepted: Vec<AutoLabelMatch> = Vec::new();
+        l1_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+        l1_cands.truncate(self.params.l1_max_candidates);
 
-        for cand in cands {
-            let box_model = BoundingBox {
-                x0: cand.x0 * img_sz / iw,
-                y0: cand.y0 * img_sz / ih,
-                x1: cand.x1 * img_sz / iw,
-                y1: cand.y1 * img_sz / ih,
+        // ── LAYER 2: Tight-box PVS refinement + strict ref OSNet/FPN verification ──
+        let mut verified: Vec<AutoLabelMatch> = Vec::new();
+        for (cand_box, _l1_cos) in l1_cands {
+            // Pass 1 (coarse PVS from L1 proposal)
+            let box_m1 = BoundingBox {
+                x0: cand_box.x0 * img_sz / iw,
+                y0: cand_box.y0 * img_sz / ih,
+                x1: cand_box.x1 * img_sz / iw,
+                y1: cand_box.y1 * img_sz / ih,
             };
-            let pvs = PvsParams {
+            let pvs1 = PvsParams {
                 pos_points: Vec::new(),
                 neg_points: Vec::new(),
-                bbox: Some(box_model),
+                bbox: Some(box_m1),
                 multimask: false,
             };
-            let dec_out = model.segment_pvs(&fpn_feats, &pvs)?;
-            let det = Self::select_mask_for_box(&dec_out, &cand, iw, ih, 16)?;
+            let dec1 = model.segment_pvs(&fpn_feats, &pvs1)?;
+            let (det1, centroid1) = Self::select_mask_for_box(&dec1, &cand_box, iw, ih)?;
+
+            // Pass 2 (tight-box refinement: tighten box to largest mask component + centroid point)
+            let tight_px1 = BoundingBox {
+                x0: det1.bbox.x0 * iw / det1.mask.width as f32,
+                y0: det1.bbox.y0 * ih / det1.mask.height as f32,
+                x1: det1.bbox.x1 * iw / det1.mask.width as f32,
+                y1: det1.bbox.y1 * ih / det1.mask.height as f32,
+            };
+            let box_m2 = BoundingBox {
+                x0: tight_px1.x0 * img_sz / iw,
+                y0: tight_px1.y0 * img_sz / ih,
+                x1: tight_px1.x1 * img_sz / iw,
+                y1: tight_px1.y1 * img_sz / ih,
+            };
+            let mut pos_pts = Vec::new();
+            if let Some((cx, cy)) = centroid1 {
+                pos_pts.push(Point {
+                    x: cx * img_sz / det1.mask.width as f32,
+                    y: cy * img_sz / det1.mask.height as f32,
+                });
+            }
+            let pvs2 = PvsParams {
+                pos_points: pos_pts,
+                neg_points: Vec::new(),
+                bbox: Some(box_m2),
+                multimask: false,
+            };
+            let dec2 = model.segment_pvs(&fpn_feats, &pvs2)?;
+            let (det, _) = Self::select_mask_for_box(&dec2, &tight_px1, iw, ih)?;
 
             if det.iou_score < self.params.min_iou_score
                 || det.mask.obj_score < self.params.min_obj_score
@@ -543,29 +623,27 @@ impl OneShotAutoLabeler {
                 continue;
             }
 
-            let sx = iw / det.mask.width as f32;
-            let sy = ih / det.mask.height as f32;
-            let det_px = BoundingBox {
-                x0: det.bbox.x0 * sx,
-                y0: det.bbox.y0 * sy,
-                x1: det.bbox.x1 * sx,
-                y1: det.bbox.y1 * sy,
+            let tight_px = BoundingBox {
+                x0: det.bbox.x0 * iw / det.mask.width as f32,
+                y0: det.bbox.y0 * ih / det.mask.height as f32,
+                x1: det.bbox.x1 * iw / det.mask.width as f32,
+                y1: det.bbox.y1 * ih / det.mask.height as f32,
             };
-            let det_area_norm = ((det_px.x1 - det_px.x0).max(0.0)
-                * (det_px.y1 - det_px.y0).max(0.0))
+            let det_area_norm = ((tight_px.x1 - tight_px.x0).max(0.0)
+                * (tight_px.y1 - tight_px.y0).max(0.0))
                 / (iw * ih);
-            if ref_area > 0.0
-                && (det_area_norm > self.params.max_area_ratio * ref_area
-                    || det_area_norm < self.params.min_area_ratio * ref_area)
+            if ref_sig.area_norm > 0.0
+                && (det_area_norm > self.params.l1_max_area_ratio * ref_sig.area_norm
+                    || det_area_norm < self.params.l1_min_area_ratio * ref_sig.area_norm)
             {
                 continue;
             }
 
             let norm_box = BoundingBox {
-                x0: det_px.x0 / iw,
-                y0: det_px.y0 / ih,
-                x1: det_px.x1 / iw,
-                y1: det_px.y1 / ih,
+                x0: tight_px.x0 / iw,
+                y0: tight_px.y0 / ih,
+                x1: tight_px.x1 / iw,
+                y1: tight_px.y1 / ih,
             };
             let cand_fpn = Self::mask_mapped_fpn_proto(
                 &nr,
@@ -577,15 +655,11 @@ impl OneShotAutoLabeler {
                 det.mask.height,
                 Some(&norm_box),
             );
-            let s_fpn = self
-                .gallery
-                .iter()
-                .map(|sig| Self::cosine(&cand_fpn, &sig.proto_fpn))
-                .fold(-1.0f32, f32::max);
+            let s_fpn = Self::cosine(&cand_fpn, &ref_sig.proto_fpn);
 
             let (crop_t, _) = MaskCropper::extract_masked_crop(
                 dyn_img,
-                &det_px,
+                &tight_px,
                 &det.mask.data,
                 det.mask.width,
                 det.mask.height,
@@ -594,33 +668,19 @@ impl OneShotAutoLabeler {
                 &osnet.device,
             )?;
             let cand_reid = osnet.forward(&crop_t)?.squeeze(0)?.to_vec1::<f32>()?;
-            let s_reid = self
-                .gallery
-                .iter()
-                .map(|sig| Self::cosine(&cand_reid, &sig.proto_reid))
-                .fold(-1.0f32, f32::max);
+            let s_reid = Self::cosine(&cand_reid, &ref_sig.proto_reid);
 
-            if s_fpn < self.params.min_fpn_cosine || s_reid < self.params.min_reid_cosine {
-                continue;
-            }
-
+            let scale_ratio = (det_area_norm / ref_sig.area_norm.max(1e-6)).max(1e-6);
+            let s_scale = (-scale_ratio.ln().abs()).exp();
             let s_final = self.params.w_fpn * s_fpn
                 + self.params.w_reid * s_reid
-                + self.params.w_iou * det.iou_score;
+                + self.params.w_scale * s_scale;
 
-            if s_final >= self.params.accept_threshold {
-                if s_final >= self.params.high_conf_threshold
-                    && self.gallery.len() < self.params.max_gallery_size
-                {
-                    self.gallery.push(ExemplarSignature {
-                        proto_fpn: cand_fpn,
-                        proto_reid: cand_reid,
-                        area_norm: det_area_norm,
-                        w_norm: (det_px.x1 - det_px.x0).max(1.0) / iw,
-                        h_norm: (det_px.y1 - det_px.y0).max(1.0) / ih,
-                    });
-                }
-                accepted.push(AutoLabelMatch {
+            if s_fpn >= self.params.l2_min_fpn_cosine
+                && s_reid >= self.params.l2_min_reid_cosine
+                && s_final >= self.params.l2_accept_threshold
+            {
+                verified.push(AutoLabelMatch {
                     detection: det,
                     s_fpn,
                     s_reid,
@@ -629,10 +689,14 @@ impl OneShotAutoLabeler {
             }
         }
 
-        // 6. NMS on accepted detections
-        accepted.sort_by(|a, b| b.s_final.total_cmp(&a.s_final));
-        let mut kept: Vec<AutoLabelMatch> = Vec::with_capacity(accepted.len());
-        for m in accepted {
+        // NMS + Relative-margin filtering when multiple boxes survive Layer 2
+        verified.sort_by(|a, b| b.s_final.total_cmp(&a.s_final));
+        let mut kept: Vec<AutoLabelMatch> = Vec::with_capacity(verified.len());
+        let best_score = verified.first().map(|m| m.s_final).unwrap_or(0.0);
+        for m in verified {
+            if m.s_final < best_score - self.params.l2_relative_margin {
+                continue;
+            }
             let overlaps = kept.iter().any(|k| {
                 SimilarFinder::box_iou(&k.detection.bbox, &m.detection.bbox)
                     > self.params.nms_iou_threshold
@@ -644,9 +708,9 @@ impl OneShotAutoLabeler {
 
         debug!(
             peaks = peaks.len(),
-            accepted = kept.len(),
-            gallery = self.gallery.len(),
-            "autolabel predict_image complete"
+            kept = kept.len(),
+            best_score,
+            "2-layer autolabel predict complete"
         );
         Ok(kept)
     }
