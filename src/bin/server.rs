@@ -1,0 +1,248 @@
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use image::{ImageFormat, Luma, ImageBuffer};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+use edgetam::{
+    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, Point, PvsParams, VisualTrackParams,
+};
+
+#[derive(Clone)]
+struct AppState {
+    engine: Arc<Mutex<EdgeTamEngine>>,
+}
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = serde_json::json!({ "error": self.1 });
+        (self.0, Json(body)).into_response()
+    }
+}
+
+impl From<edgetam::EdgeTamError> for ApiError {
+    fn from(err: edgetam::EdgeTamError) -> Self {
+        error!(%err, "engine error");
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+    }
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    device: String,
+    model_loaded: bool,
+    img_size: usize,
+}
+
+#[derive(Deserialize)]
+struct SegmentRequest {
+    image_base64: String,
+    #[serde(default)]
+    pos_points: Vec<Point>,
+    #[serde(default)]
+    neg_points: Vec<Point>,
+    bbox: Option<BoundingBox>,
+    #[serde(default)]
+    multimask: bool,
+}
+
+#[derive(Serialize)]
+struct DetectionDto {
+    bbox: BoundingBox,
+    score: f32,
+    iou_score: f32,
+    instance_id: Option<usize>,
+    mask_width: u32,
+    mask_height: u32,
+    mask_png_base64: String,
+}
+
+#[derive(Serialize)]
+struct SegmentResponse {
+    detections: Vec<DetectionDto>,
+    latency_ms: f64,
+}
+
+#[derive(Deserialize)]
+struct PropagateRequest {
+    image_base64: String,
+}
+
+#[derive(Serialize)]
+struct PropagateResponse {
+    frame_index: usize,
+    detections: Vec<DetectionDto>,
+    latency_ms: f64,
+}
+
+fn encode_mask_png_base64(det: &Detection) -> Result<String, ApiError> {
+    let img: ImageBuffer<Luma<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(det.mask.width, det.mask.height, det.mask.data.clone())
+            .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid mask buffer".into()))?;
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(B64.encode(buf.into_inner()))
+}
+
+fn to_dto(det: &Detection) -> Result<DetectionDto, ApiError> {
+    Ok(DetectionDto {
+        bbox: det.bbox,
+        score: det.score,
+        iou_score: det.iou_score,
+        instance_id: det.instance_id,
+        mask_width: det.mask.width,
+        mask_height: det.mask.height,
+        mask_png_base64: encode_mask_png_base64(det)?,
+    })
+}
+
+fn decode_image_b64(b64: &str) -> Result<Vec<u8>, ApiError> {
+    B64.decode(b64.trim())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid base64 image: {e}")))
+}
+
+async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let eng = state.engine.lock().await;
+    Json(HealthResponse {
+        status: "ok",
+        device: format!("{:?}", eng.device),
+        model_loaded: eng.model.is_some(),
+        img_size: eng.config.img_size,
+    })
+}
+
+async fn segment(
+    State(state): State<AppState>,
+    Json(req): Json<SegmentRequest>,
+) -> Result<Json<SegmentResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let pvs = PvsParams {
+        pos_points: req.pos_points,
+        neg_points: req.neg_points,
+        bbox: req.bbox,
+        multimask: req.multimask,
+    };
+
+    let mut eng = state.engine.lock().await;
+    eng.encode_image_bytes(&img_bytes)?;
+    let res = eng.segment_pvs(&pvs)?;
+
+    let mut detections = Vec::with_capacity(res.detections.len());
+    for det in &res.detections {
+        detections.push(to_dto(det)?);
+    }
+
+    Ok(Json(SegmentResponse {
+        detections,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn track_init(
+    State(state): State<AppState>,
+    Json(req): Json<SegmentRequest>,
+) -> Result<Json<SegmentResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let pvs = PvsParams {
+        pos_points: req.pos_points,
+        neg_points: req.neg_points,
+        bbox: req.bbox,
+        multimask: req.multimask,
+    };
+
+    let mut eng = state.engine.lock().await;
+    eng.init_tracker(VisualTrackParams::default());
+    eng.encode_image_bytes(&img_bytes)?;
+    let det = eng.tracker_add_instance(&pvs)?;
+    let dto = to_dto(&det)?;
+
+    Ok(Json(SegmentResponse {
+        detections: vec![dto],
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn track_propagate(
+    State(state): State<AppState>,
+    Json(req): Json<PropagateRequest>,
+) -> Result<Json<PropagateResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+
+    let mut eng = state.engine.lock().await;
+    let res = eng.propagate_frame_bytes(&img_bytes)?;
+    let frame_index = eng.tracker.as_ref().map(|t| t.frame_index).unwrap_or(0);
+
+    let mut detections = Vec::with_capacity(res.detections.len());
+    for det in &res.detections {
+        detections.push(to_dto(det)?);
+    }
+
+    Ok(Json(PropagateResponse {
+        frame_index,
+        detections,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn track_reset(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let mut eng = state.engine.lock().await;
+    if let Some(t) = eng.tracker.as_mut() {
+        t.reset();
+    }
+    Json(serde_json::json!({ "status": "reset" }))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = EdgeTamConfig::from_env()?;
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.rust_log));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let bind_addr = format!("{}:{}", config.server_host, config.server_port);
+    let mut engine = EdgeTamEngine::new(config)?;
+    if engine.config.model_path.exists() {
+        engine.load_model()?;
+    } else {
+        tracing::warn!(
+            path = %engine.config.model_path.display(),
+            "model_path does not exist yet; server starting without loaded model"
+        );
+    }
+
+    let state = AppState {
+        engine: Arc::new(Mutex::new(engine)),
+    };
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/segment", post(segment))
+        .route("/track/init", post(track_init))
+        .route("/track/propagate", post(track_propagate))
+        .route("/track/reset", post(track_reset))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    info!(addr = %bind_addr, "EdgeTAM Rust server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}

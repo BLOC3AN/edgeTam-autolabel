@@ -68,7 +68,7 @@ impl Default for EdgeTamHyperParams {
             sam_mlp_dim: 2048,
             pred_obj_scores: true,
             mem_out_dim: 64,
-            mem_attn_layers: 4,
+            mem_attn_layers: 2,
             mem_attn_ffn_dim: 2048,
             num_maskmem: 7,
             max_obj_ptrs: 16,

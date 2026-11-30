@@ -14,7 +14,8 @@ pub struct SqueezeExcite {
 
 impl SqueezeExcite {
     pub fn load(vb: VarBuilder, channels: usize, se_ratio_x100: usize) -> Result<Self> {
-        let rd_channels = (channels * se_ratio_x100) / 100;
+        let raw = (channels * se_ratio_x100) / 100;
+        let rd_channels = (((raw + 4) / 8) * 8).max(8);
         let cfg = Conv2dConfig::default();
         let fc1 = conv2d(channels, rd_channels, 1, cfg, vb.pp("fc1"))?;
         let fc2 = conv2d(rd_channels, channels, 1, cfg, vb.pp("fc2"))?;

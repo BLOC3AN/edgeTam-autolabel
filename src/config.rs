@@ -12,6 +12,8 @@ pub struct EdgeTamConfig {
     pub img_size: usize,
     pub model_path: PathBuf,
     pub rust_log: String,
+    pub server_host: String,
+    pub server_port: u16,
 }
 
 impl EdgeTamConfig {
@@ -37,6 +39,11 @@ impl EdgeTamConfig {
                 .unwrap_or_else(|_| "./models/edgetam.safetensors".to_string()),
         );
         let rust_log = env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
+        let server_host = env::var("SERVER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let server_port = env::var("SERVER_PORT")
+            .unwrap_or_else(|_| "8080".to_string())
+            .parse::<u16>()
+            .map_err(|e| EdgeTamError::Config(format!("invalid SERVER_PORT: {e}")))?;
 
         info!(
             device = %device,
@@ -52,6 +59,8 @@ impl EdgeTamConfig {
             img_size,
             model_path,
             rust_log,
+            server_host,
+            server_port,
         })
     }
 }

@@ -74,9 +74,9 @@ impl EdgeTamEngine {
         Ok(())
     }
 
-    /// Load and preprocess an image file into NCHW tensor `[1, 3, img_size, img_size]`.
-    pub fn preprocess_image_path<P: AsRef<Path>>(&self, path: P) -> Result<(Tensor, (u32, u32))> {
-        let img = image::open(path.as_ref())?.to_rgb8();
+    /// Preprocess an in-memory `DynamicImage` into NCHW tensor `[1, 3, img_size, img_size]`.
+    pub fn preprocess_dynamic_image(&self, dyn_img: image::DynamicImage) -> Result<(Tensor, (u32, u32))> {
+        let img = dyn_img.to_rgb8();
         let orig_size = (img.width(), img.height());
         let size = self.config.img_size as u32;
         let resized = image::imageops::resize(&img, size, size, FilterType::Triangle);
@@ -99,13 +99,33 @@ impl EdgeTamEngine {
         Ok((tensor, orig_size))
     }
 
-    /// Encode an image file through RepViT + FPN neck and cache features in state.
-    pub fn encode_image_path<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+    /// Load and preprocess an image file into NCHW tensor `[1, 3, img_size, img_size]`.
+    pub fn preprocess_image_path<P: AsRef<Path>>(&self, path: P) -> Result<(Tensor, (u32, u32))> {
+        self.preprocess_dynamic_image(image::open(path.as_ref())?)
+    }
+
+    /// Encode an in-memory image (PNG/JPEG bytes) through RepViT + FPN neck and cache features.
+    pub fn encode_image_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let dyn_img = image::load_from_memory(bytes)?;
+        let (input, orig_size) = self.preprocess_dynamic_image(dyn_img)?;
         let model = self
             .model
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
-        let (input, orig_size) = self.preprocess_image_path(path)?;
+        let feats = model.encode_image(&input)?;
+        self.cached_fpn_feats = Some(feats);
+        self.orig_size = Some(orig_size);
+        Ok(())
+    }
+
+    /// Encode an image file through RepViT + FPN neck and cache features in state.
+    pub fn encode_image_path<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        let dyn_img = image::open(path.as_ref())?;
+        let (input, orig_size) = self.preprocess_dynamic_image(dyn_img)?;
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
         let feats = model.encode_image(&input)?;
         self.cached_fpn_feats = Some(feats);
         self.orig_size = Some(orig_size);
@@ -151,6 +171,25 @@ impl EdgeTamEngine {
             .ok_or_else(|| EdgeTamError::InvalidState("tracker not initialized".into()))?;
 
         tracker.add_instance(model, fpn_feats, pvs_params)
+    }
+
+    /// Encode the next frame from raw bytes and propagate all tracked instances.
+    pub fn propagate_frame_bytes(&mut self, bytes: &[u8]) -> Result<SegmentationResult> {
+        self.encode_image_bytes(bytes)?;
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
+        let fpn_feats = self
+            .cached_fpn_feats
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("image not encoded".into()))?;
+        let tracker = self
+            .tracker
+            .as_mut()
+            .ok_or_else(|| EdgeTamError::InvalidState("tracker not initialized".into()))?;
+
+        tracker.propagate_frame(model, fpn_feats)
     }
 
     /// Encode the next frame and propagate all tracked instances.
