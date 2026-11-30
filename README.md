@@ -1,26 +1,149 @@
-# edgetam.cpp
+# EdgeTAM AutoLabel (Pure Rust Engine)
 
-C++14 / ggml inference and interactive labeling assistant for **EdgeTAM** (RepViT + FPN + Spatial Perceiver + SAM2-style visual tracker).
+Pure Rust inference & one-shot auto-labeling engine for **EdgeTAM** + **OSNet x0.25 INT8**, powered by [Candle](https://github.com/huggingface/candle) (CPU & CUDA) and [Axum](https://github.com/tokio-rs/axum).
 
-## Structure
+No C/C++ build dependencies (`CMake`, `ggml`, submodules) and no Python/PyTorch runtime required on the inference server.
 
-- [edgetam.h](edgetam.h), [edgetam.cpp](edgetam.cpp) — Core EdgeTAM library (`libedgetam.a`)
-- [examples/edgetam_label.cpp](examples/edgetam_label.cpp) — Interactive YOLO box-labeling GUI (`edgetam_label`)
-- [examples/profile_edgetam.cpp](examples/profile_edgetam.cpp) — Per-stage RepViT+FPN latency profiler (`edgetam_profile`)
-- [examples/quantize.cpp](examples/quantize.cpp) — Weight quantization tool (`edgetam_quantize`)
-- [convert_edgetam_to_ggml.py](convert_edgetam_to_ggml.py), [ggml_writer.py](ggml_writer.py) — Convert EdgeTAM checkpoints to `.ggml`
+---
 
-## Build
+## Features
+
+- **Pure Rust EdgeTAM Core (`src/model/`):**
+  - `RepViT` backbone + `FPN` neck (`repvit.rs`, `fpn.rs`)
+  - `SamPromptEncoder` + `SamMaskDecoder` with GEMM-based `Deconv2x2` (`prompt_encoder.rs`, `mask_decoder.rs`)
+  - Memory & Tracking subsystem: `MemoryEncoder`, `PerceiverResampler`, `MemoryAttention` (2D Axial RoPE), `VisualTracker` (`memory_encoder.rs`, `perceiver.rs`, `memory_attention.rs`, `tracker.rs`)
+  - Memory-mapped `.safetensors` loading (`VarBuilder::from_mmaped_safetensors`)
+- **OSNet x0.25 INT8 Re-ID (`src/osnet.rs`):**
+  - `MaskCropper`: removes background using EdgeTAM masks (replaces background with ImageNet mean) before resizing to `128×256`
+  - `QuantizedConv2d` symmetric INT8 weights (~126 KB backbone in memory) with F32 embedding head (512-dim L2-normalized)
+- **2-Layer One-Shot AutoLabel (`src/autolabel.rs`):**
+  - **Enroll:** 1 exemplar image + 1 bounding box → extracts mask-mapped FPN prototype (256-d) + mask-filtered OSNet INT8 signature (512-d)
+  - **Layer 1 (High-Recall Proposal):** Scale-adaptive dynamic peak detection + priority-flood watershed on `fpn_feats[2]`
+  - **Layer 2 (Verification & Refinement):** Largest-component mask cleanup + PVS pass-2 tight-box refinement (with centroid prompt) + strict ref verification (`s_fpn`, `s_reid`, `s_scale`, relative margin & NMS)
+- **Extra Vision Utilities:**
+  - Pure Rust **SLIC superpixels** (`src/slic.rs`, `POST /slic`)
+  - Zero-shot **Find Similar Objects** (`src/similar.rs`, `POST /find_similar`)
+- **HTTP Service (`src/bin/server.rs`) & Local OpenCV Clients (`examples/`):**
+  - Run `edgetam-server` on a headless GPU server and connect from a local machine over SSH tunnel.
+
+---
+
+## Measured Resource Footprint (Tesla V100 16GB, CUDA 12.2)
+
+| Metric | Value |
+|---|---|
+| GPU VRAM (`edgetam-server`) | **~606 MiB** |
+| Host RAM (RSS) | **~464 MB** |
+| Binary (`target/release/edgetam-server`) | **47 MB** |
+| `models/edgetam.safetensors` | **53 MB** |
+| `models/osnet_x0_25.safetensors` | **796 KB** (~126 KB INT8 backbone) |
+
+---
+
+## Quick Start
+
+### 1. Configure `.env`
+
+Copy `.env.example` to `.env` and adjust as needed:
 
 ```bash
-mkdir -p build && cd build
-cmake ..
-make -j$(nproc)
+cp .env.example .env
 ```
 
-## Run
+Key variables:
+- `CUDA_VISIBLE_DEVICES=3` (pin to a specific GPU)
+- `CUDA_HOME=/usr/local/cuda-12.2` (match host NVIDIA driver)
+- `EDGETAM_DEVICE=cuda` (`cuda` or `cpu`)
+- `EDGETAM_IMG_SIZE=1024`
+- `EDGETAM_MODEL_PATH=./models/edgetam.safetensors`
+- `SERVER_HOST=127.0.0.1`
+- `SERVER_PORT=8091`
+
+Place weights in `./models/`:
+- `./models/edgetam.safetensors`
+- `./models/osnet_x0_25.safetensors`
+
+### 2. Build & Test
 
 ```bash
-./build/examples/edgetam_label --model models/edgetam_q8_0.ggml --images-dir dataset
-./build/examples/edgetam_profile --model models/edgetam_q8_0.ggml --image dataset/cuc-lanh_f000001_0.04s.jpg
+# CPU
+cargo test
+cargo build --release --bin edgetam-server
+
+# CUDA (example pinning GPU 3)
+CUDA_VISIBLE_DEVICES=3 cargo test --features cuda
+CUDA_VISIBLE_DEVICES=3 cargo build --release --features cuda --bin edgetam-server
 ```
+
+### 3. Run Inference Server
+
+```bash
+CUDA_VISIBLE_DEVICES=3 ./target/release/edgetam-server
+```
+
+If running on a remote headless server, forward the port to your local machine:
+
+```bash
+ssh -N -L 8091:127.0.0.1:8091 <remote-host>
+```
+
+---
+
+## HTTP API Endpoints
+
+- `GET /health` — Server status, active device, `model_loaded`, `img_size`
+- `POST /segment` — Single-frame PVS segmentation (`image_base64`, `pos_points`, `neg_points`, `bbox`)
+- `POST /track/init` — Initialize visual tracker on frame 0
+- `POST /track/propagate` — Propagate tracked instances to the next frame
+- `POST /track/reset` — Reset tracker state
+- `POST /slic` — SLIC superpixel segmentation (`boundary_png_base64`)
+- `POST /find_similar` — Zero-shot similar-object proposals on the current frame
+- `POST /reid/extract` — Mask-filtered crop + OSNet INT8 512-dim Re-ID embedding
+- `POST /autolabel/enroll` — Enroll 1 exemplar object (`image_base64`, `exemplar_box`, optional `params`)
+- `POST /autolabel/predict` — Run 2-layer One-Shot AutoLabel on any image (continuous or discrete)
+
+---
+
+## Local Client Scripts (`examples/`)
+
+- **One-Shot Batch AutoLabel** (select 1 exemplar box, auto-label entire dataset to YOLO `.txt` with live preview):
+  ```bash
+  python3 examples/batch_autolabel.py --images-dir ./data --out-dir ./labels_auto --class-id 0
+  ```
+- **Interactive Sequence Tracker** (draw box, step/auto-propagate frames):
+  ```bash
+  python3 examples/autolabel_client.py --images-dir ./data --out-dir ./labels --class-id 0
+  ```
+- **YOLO Label Viewer** (review labeled images, press `d` to delete bad labels):
+  ```bash
+  python3 examples/view_labels.py --images-dir ./data --labels-dir ./labels_auto
+  ```
+
+---
+
+## Project Layout
+
+```text
+├── Cargo.toml
+├── .env.example
+├── src/
+│   ├── lib.rs              # Public library exports
+│   ├── main.rs             # CLI entrypoint
+│   ├── bin/server.rs       # Axum HTTP service (edgetam-server)
+│   ├── config.rs           # .env configuration loader
+│   ├── error.rs            # Unified EdgeTamError
+│   ├── types.rs            # Geometry, Mask, Detection, PVS & Tracker types
+│   ├── engine.rs           # High-level EdgeTamEngine
+│   ├── tracker.rs          # VisualTracker & mask post-processing
+│   ├── slic.rs             # Pure Rust SLIC superpixels
+│   ├── similar.rs          # Cosine heatmap + peak + watershed finder
+│   ├── osnet.rs            # MaskCropper & OSNet x0.25 INT8 Re-ID
+│   ├── autolabel.rs        # 2-Layer One-Shot AutoLabeler
+│   └── model/              # RepViT, FPN, PromptEncoder, MaskDecoder, Memory, Perceiver
+├── tests/                  # CPU & CUDA integration tests
+└── examples/               # OpenCV client tools for local visualization
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
