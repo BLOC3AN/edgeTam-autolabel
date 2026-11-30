@@ -17,8 +17,8 @@ use tracing_subscriber::EnvFilter;
 
 use edgetam::{
     AutoLabelParams, AutoLabelSessionManager, BoundingBox, Detection, DinoV3VitS16, EdgeTamConfig,
-    EdgeTamEngine, FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams, SlicParams,
-    SlicSegmenter, VisualTrackParams,
+    EdgeTamEngine, EnrollExemplar, FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams,
+    SlicParams, SlicSegmenter, VisualTrackParams,
 };
 
 #[derive(Clone)]
@@ -177,6 +177,10 @@ fn default_session_id() -> String {
 struct ExemplarItem {
     object_id: usize,
     bbox: BoundingBox,
+    #[serde(default)]
+    pos_points: Vec<Point>,
+    #[serde(default)]
+    neg_points: Vec<Point>,
 }
 
 #[derive(Deserialize)]
@@ -184,11 +188,15 @@ struct AutoLabelEnrollRequest {
     #[serde(default = "default_session_id")]
     session_id: String,
     image_base64: String,
-    /// Multi-object enrollment: list of `{ object_id, bbox }`.
+    /// Multi-object enrollment: list of `{ object_id, bbox, pos_points, neg_points }`.
     #[serde(default)]
     exemplars: Vec<ExemplarItem>,
     /// Backward-compatible single exemplar box (assigned `object_id = 0`).
     exemplar_box: Option<BoundingBox>,
+    #[serde(default)]
+    pos_points: Vec<Point>,
+    #[serde(default)]
+    neg_points: Vec<Point>,
     params: Option<AutoLabelParams>,
 }
 
@@ -493,14 +501,24 @@ async fn autolabel_enroll(
     let dyn_img = image::load_from_memory(&img_bytes)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
 
-    let mut pairs: Vec<(usize, BoundingBox)> = req
+    let mut items: Vec<EnrollExemplar> = req
         .exemplars
         .into_iter()
-        .map(|item| (item.object_id, item.bbox))
+        .map(|item| EnrollExemplar {
+            object_id: item.object_id,
+            bbox: item.bbox,
+            pos_points: item.pos_points,
+            neg_points: item.neg_points,
+        })
         .collect();
-    if pairs.is_empty() {
+    if items.is_empty() {
         if let Some(b) = req.exemplar_box {
-            pairs.push((0, b));
+            items.push(EnrollExemplar {
+                object_id: 0,
+                bbox: b,
+                pos_points: req.pos_points,
+                neg_points: req.neg_points,
+            });
         } else {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -517,7 +535,7 @@ async fn autolabel_enroll(
         &state.osnet,
         state.dinov3.as_deref(),
         &dyn_img,
-        &pairs,
+        &items,
         req.params,
     )?;
 

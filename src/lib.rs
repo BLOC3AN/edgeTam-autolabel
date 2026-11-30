@@ -10,7 +10,10 @@ pub mod slic;
 pub mod tracker;
 pub mod types;
 
-pub use autolabel::{AutoLabelMatch, AutoLabelParams, AutoLabelSession, AutoLabelSessionManager, ExemplarSignature, OneShotAutoLabeler};
+pub use autolabel::{
+    AutoLabelMatch, AutoLabelParams, AutoLabelSession, AutoLabelSessionManager, EnrollExemplar,
+    ExemplarSignature, OneShotAutoLabeler,
+};
 pub use config::EdgeTamConfig;
 pub use dinov3::{DinoV3Config, DinoV3VitS16};
 pub use engine::EdgeTamEngine;

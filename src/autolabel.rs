@@ -93,6 +93,14 @@ impl Default for AutoLabelParams {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnrollExemplar {
+    pub object_id: usize,
+    pub bbox: BoundingBox,
+    pub pos_points: Vec<Point>,
+    pub neg_points: Vec<Point>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExemplarSignature {
     pub proto_fpn: Vec<f32>,
     pub bg_protos: Vec<Vec<f32>>,
@@ -515,10 +523,20 @@ impl OneShotAutoLabeler {
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
         let fpn_feats = model.encode_image(&input_t)?;
-        self.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, &fpn_feats[2], exemplar_box_px)
+        self.enroll_with_feats(
+            model,
+            osnet,
+            dyn_img,
+            &fpn_feats,
+            &fpn_feats[2],
+            exemplar_box_px,
+            &[],
+            &[],
+        )
     }
 
-    /// Enroll 1 exemplar using pre-encoded `fpn_feats` and `dense_feat` (DINOv3 patch map or `fpn_feats[2]`).
+    /// Enroll 1 exemplar using pre-encoded `fpn_feats` and `dense_feat` (DINOv3 patch map or `fpn_feats[2]`),
+    /// optionally guided by pixel-space `pos_points_px` (keep) and `neg_points_px` (exclude & add to bg bank).
     pub fn enroll_with_feats(
         &mut self,
         model: &crate::model::EdgeTamModel,
@@ -527,6 +545,8 @@ impl OneShotAutoLabeler {
         fpn_feats: &[Tensor],
         dense_feat: &Tensor,
         exemplar_box_px: BoundingBox,
+        pos_points_px: &[Point],
+        neg_points_px: &[Point],
     ) -> Result<Detection> {
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let img_sz = model.hparams.img_size as f32;
@@ -537,9 +557,23 @@ impl OneShotAutoLabeler {
             x1: exemplar_box_px.x1 * img_sz / iw,
             y1: exemplar_box_px.y1 * img_sz / ih,
         };
+        let pos_points: Vec<Point> = pos_points_px
+            .iter()
+            .map(|p| Point {
+                x: p.x * img_sz / iw,
+                y: p.y * img_sz / ih,
+            })
+            .collect();
+        let neg_points: Vec<Point> = neg_points_px
+            .iter()
+            .map(|p| Point {
+                x: p.x * img_sz / iw,
+                y: p.y * img_sz / ih,
+            })
+            .collect();
         let pvs = PvsParams {
-            pos_points: Vec::new(),
-            neg_points: Vec::new(),
+            pos_points,
+            neg_points,
             bbox: Some(box_model),
             multimask: false,
         };
@@ -571,7 +605,7 @@ impl OneShotAutoLabeler {
             det.mask.height,
             Some(&norm_box),
         );
-        let bg_protos = Self::extract_bg_prototypes(
+        let mut bg_protos = Self::extract_bg_prototypes(
             &nr,
             d,
             h,
@@ -584,6 +618,18 @@ impl OneShotAutoLabeler {
             self.params.bg_num_prototypes,
             self.params.bg_fg_exclude_cosine,
         );
+        // Inject explicit user negative points (e.g., hand holding the tool) directly into the
+        // background bank as hard negative prototypes so similar distractors are rejected everywhere.
+        for np in neg_points_px {
+            let gx = ((np.x / iw) * w as f32)
+                .floor()
+                .clamp(0.0, (w - 1) as f32) as usize;
+            let gy = ((np.y / ih) * h as f32)
+                .floor()
+                .clamp(0.0, (h - 1) as f32) as usize;
+            let off = (gy * w + gx) * d;
+            bg_protos.push(nr[off..off + d].to_vec());
+        }
 
         let (crop_t, _) = MaskCropper::extract_masked_crop(
             dyn_img,
@@ -1218,7 +1264,7 @@ impl AutoLabelSessionManager {
         self.sessions.remove(session_id).is_some()
     }
 
-    /// Enroll one or more `(object_id, bbox)` exemplars on the same image with a single EdgeTAM + DINOv3 encode.
+    /// Enroll one or more `EnrollExemplar` items on the same image with EdgeTAM + DINOv3.
     pub fn enroll_batch(
         &mut self,
         session_id: &str,
@@ -1226,7 +1272,7 @@ impl AutoLabelSessionManager {
         osnet: &OsNetInt8,
         dinov3: Option<&DinoV3VitS16>,
         dyn_img: &DynamicImage,
-        exemplars: &[(usize, BoundingBox)],
+        exemplars: &[EnrollExemplar],
         params: Option<AutoLabelParams>,
     ) -> Result<Vec<(usize, Detection)>> {
         if exemplars.is_empty() {
@@ -1254,7 +1300,9 @@ impl AutoLabelSessionManager {
         session.touch();
 
         let mut results = Vec::with_capacity(exemplars.len());
-        for &(obj_id, bbox) in exemplars {
+        for item in exemplars {
+            let obj_id = item.object_id;
+            let bbox = item.bbox;
             let labeler = session
                 .labelers
                 .entry(obj_id)
@@ -1297,6 +1345,22 @@ impl AutoLabelSessionManager {
                     x1: (bbox.x1 - tx0 as f32).clamp(0.0, tw as f32),
                     y1: (bbox.y1 - ty0 as f32).clamp(0.0, th as f32),
                 };
+                let local_pos: Vec<Point> = item
+                    .pos_points
+                    .iter()
+                    .map(|p| Point {
+                        x: (p.x - tx0 as f32).clamp(0.0, tw as f32),
+                        y: (p.y - ty0 as f32).clamp(0.0, th as f32),
+                    })
+                    .collect();
+                let local_neg: Vec<Point> = item
+                    .neg_points
+                    .iter()
+                    .map(|p| Point {
+                        x: (p.x - tx0 as f32).clamp(0.0, tw as f32),
+                        y: (p.y - ty0 as f32).clamp(0.0, th as f32),
+                    })
+                    .collect();
 
                 let (tile_input, _) = engine.preprocess_dynamic_image(tile_img.clone())?;
                 let tile_fpn = model.encode_image(&tile_input)?;
@@ -1310,8 +1374,8 @@ impl AutoLabelSessionManager {
                     object_id = obj_id,
                     tile_w = tw,
                     tile_h = th,
-                    cells_w,
-                    cells_h,
+                    pos_pts = local_pos.len(),
+                    neg_pts = local_neg.len(),
                     "using Scale-Matched SAHI Enroll for small exemplar"
                 );
                 let tile_det = labeler.enroll_with_feats(
@@ -1321,6 +1385,8 @@ impl AutoLabelSessionManager {
                     &tile_fpn,
                     tile_dense,
                     local_box,
+                    &local_pos,
+                    &local_neg,
                 )?;
 
                 // Normalize stored geometry back to full-image proportions for Adaptive SAHI trigger & scaling
@@ -1363,7 +1429,16 @@ impl AutoLabelSessionManager {
                     }
                 };
                 let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
-                labeler.enroll_with_feats(model, osnet, dyn_img, fpn_feats, dense_feat, bbox)?
+                labeler.enroll_with_feats(
+                    model,
+                    osnet,
+                    dyn_img,
+                    fpn_feats,
+                    dense_feat,
+                    bbox,
+                    &item.pos_points,
+                    &item.neg_points,
+                )?
             };
 
             det.instance_id = Some(obj_id);

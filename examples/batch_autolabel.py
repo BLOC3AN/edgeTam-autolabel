@@ -85,7 +85,7 @@ class AutoLabelClient:
         self,
         session_id: str,
         img_bytes: bytes,
-        exemplars: List[Tuple[int, Tuple[float, float, float, float]]],
+        exemplars: List[dict],
     ) -> dict:
         return self._request(
             "POST",
@@ -93,13 +93,7 @@ class AutoLabelClient:
             {
                 "session_id": session_id,
                 "image_base64": base64.b64encode(img_bytes).decode("ascii"),
-                "exemplars": [
-                    {
-                        "object_id": obj_id,
-                        "bbox": {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]},
-                    }
-                    for obj_id, box in exemplars
-                ],
+                "exemplars": exemplars,
             },
         )
 
@@ -127,25 +121,29 @@ class AutoLabelClient:
 
 def select_exemplar_boxes(
     img_path: Path, initial_class_id: int = 0
-) -> Optional[List[Tuple[int, Tuple[float, float, float, float]]]]:
-    """Interactive multi-object box selector. Press 0-9 to switch object_id, drag to add boxes."""
+) -> Optional[List[dict]]:
+    """Interactive multi-object selector with positive (L-click) & negative (R-click) points."""
     img = cv2.imread(str(img_path))
     if img is None:
         raise RuntimeError(f"Cannot read exemplar image: {img_path}")
     h, w = img.shape[:2]
-    win = "Select Exemplar Boxes (0-9: class_id | Drag: add | u: undo | r: reset | ENTER: run | ESC: cancel)"
+    win = "Exemplar Selector (0-9: id | Drag: box | L-click: +pos | R-click: -neg | c: clear pts | ENTER: run)"
 
     state: Dict[str, object] = {
         "dragging": False,
         "start": None,
         "curr": None,
         "active_id": initial_class_id,
-        "boxes": [],  # List[Tuple[int, Tuple[float, float, float, float]]]
+        "boxes": {},   # Dict[int, Tuple[float, float, float, float]]
+        "pos_pts": {}, # Dict[int, List[Tuple[float, float]]]
+        "neg_pts": {}, # Dict[int, List[Tuple[float, float]]]
+        "order": [],   # List[int]
     }
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
         cx = max(0, min(x, w - 1))
         cy = max(0, min(y, h - 1))
+        active_id = int(state["active_id"])  # type: ignore[arg-type]
         if event == cv2.EVENT_LBUTTONDOWN:
             state["dragging"] = True
             state["start"] = (cx, cy)
@@ -157,36 +155,61 @@ def select_exemplar_boxes(
             sx, sy = state["start"]  # type: ignore[misc]
             x0, x1 = min(sx, cx), max(sx, cx)
             y0, y1 = min(sy, cy), max(sy, cy)
-            if x1 - x0 > 3 and y1 - y0 > 3:
-                active_id = int(state["active_id"])  # type: ignore[arg-type]
-                boxes: list = state["boxes"]  # type: ignore[assignment]
-                # Replace existing exemplar for the same object_id or append new one
-                boxes[:] = [(oid, b) for oid, b in boxes if oid != active_id]
-                boxes.append((active_id, (float(x0), float(y0), float(x1), float(y1))))
+            if x1 - x0 > 4 and y1 - y0 > 4:
+                boxes: dict = state["boxes"]  # type: ignore[assignment]
+                order: list = state["order"]  # type: ignore[assignment]
+                boxes[active_id] = (float(x0), float(y0), float(x1), float(y1))
+                if active_id not in order:
+                    order.append(active_id)
+            else:
+                # Single left click -> Positive point (+)
+                pos_pts: dict = state["pos_pts"]  # type: ignore[assignment]
+                pos_pts.setdefault(active_id, []).append((float(cx), float(cy)))
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            # Right click -> Negative point (-) to exclude distractors (e.g., hand)
+            neg_pts: dict = state["neg_pts"]  # type: ignore[assignment]
+            neg_pts.setdefault(active_id, []).append((float(cx), float(cy)))
 
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(win, on_mouse)
 
     while True:
         vis = img.copy()
-        boxes: List[Tuple[int, Tuple[float, float, float, float]]] = state["boxes"]  # type: ignore[assignment]
+        boxes: Dict[int, Tuple[float, float, float, float]] = state["boxes"]  # type: ignore[assignment]
+        pos_pts: Dict[int, List[Tuple[float, float]]] = state["pos_pts"]  # type: ignore[assignment]
+        neg_pts: Dict[int, List[Tuple[float, float]]] = state["neg_pts"]  # type: ignore[assignment]
+        order: List[int] = state["order"]  # type: ignore[assignment]
         active_id = int(state["active_id"])  # type: ignore[arg-type]
 
-        for oid, (bx0, by0, bx1, by1) in boxes:
+        for oid in order:
+            if oid not in boxes:
+                continue
+            bx0, by0, bx1, by1 = boxes[oid]
             col = color_for_id(oid)
             p0, p1 = (int(round(bx0)), int(round(by0))), (int(round(bx1)), int(round(by1)))
             cv2.rectangle(vis, p0, p1, col, 2)
             cv2.putText(vis, f"id={oid}", (p0[0], max(p0[1] - 6, 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col, 2, cv2.LINE_AA)
 
+        for oid, pts in pos_pts.items():
+            for px, py in pts:
+                cv2.circle(vis, (int(round(px)), int(round(py))), 6, (0, 255, 0), -1)
+                cv2.circle(vis, (int(round(px)), int(round(py))), 7, (255, 255, 255), 1)
+        for oid, pts in neg_pts.items():
+            for px, py in pts:
+                cv2.circle(vis, (int(round(px)), int(round(py))), 6, (0, 0, 255), -1)
+                cv2.circle(vis, (int(round(px)), int(round(py))), 7, (255, 255, 255), 1)
+
         if state["dragging"] and state["start"] and state["curr"]:
             cv2.rectangle(vis, state["start"], state["curr"], color_for_id(active_id), 2)
 
+        n_pos = len(pos_pts.get(active_id, []))
+        n_neg = len(neg_pts.get(active_id, []))
         header = (
-            f"Active class_id={active_id} (press 0-9) | Selected={len(boxes)} | "
-            f"u: undo | r: reset | ENTER/SPACE: run"
+            f"id={active_id} (0-9) | Boxes={len(boxes)} | +pos={n_pos} (L-click) -neg={n_neg} (R-click) | "
+            f"c: clear pts | r: reset | ENTER: run"
         )
         cv2.rectangle(vis, (0, 0), (w, 34), (20, 20, 20), -1)
-        cv2.putText(vis, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_for_id(active_id), 2, cv2.LINE_AA)
+        cv2.putText(vis, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color_for_id(active_id), 2, cv2.LINE_AA)
 
         cv2.imshow(win, vis)
         key = cv2.waitKey(20) & 0xFF
@@ -195,14 +218,36 @@ def select_exemplar_boxes(
             return None
         if ord("0") <= key <= ord("9"):
             state["active_id"] = key - ord("0")
+        elif key == ord("c"):
+            pos_pts.pop(active_id, None)
+            neg_pts.pop(active_id, None)
         elif key == ord("r"):
             boxes.clear()
-        elif key in (ord("u"), 8) and boxes:
-            boxes.pop()
+            pos_pts.clear()
+            neg_pts.clear()
+            order.clear()
+        elif key in (ord("u"), 8) and order:
+            last_id = order.pop()
+            boxes.pop(last_id, None)
+            pos_pts.pop(last_id, None)
+            neg_pts.pop(last_id, None)
         elif key in (13, 10, ord(" ")) and boxes:
             cv2.destroyWindow(win)
-            logging.info("Selected %d exemplar box(es) on %dx%d: %s", len(boxes), w, h, boxes)
-            return boxes
+            result = []
+            for oid in order:
+                if oid not in boxes:
+                    continue
+                b = boxes[oid]
+                result.append(
+                    {
+                        "object_id": oid,
+                        "bbox": {"x0": b[0], "y0": b[1], "x1": b[2], "y1": b[3]},
+                        "pos_points": [{"x": x, "y": y} for x, y in pos_pts.get(oid, [])],
+                        "neg_points": [{"x": x, "y": y} for x, y in neg_pts.get(oid, [])],
+                    }
+                )
+            logging.info("Selected %d exemplar(s) on %dx%d: %s", len(result), w, h, result)
+            return result
 
 
 def draw_matches(
