@@ -210,6 +210,8 @@ def write_yolo_boxes(
     if lines:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    elif out_path.exists():
+        out_path.unlink()
     return len(lines)
 
 
