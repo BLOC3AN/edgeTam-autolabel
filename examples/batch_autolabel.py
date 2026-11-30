@@ -80,13 +80,71 @@ def select_exemplar_box(img_path: Path) -> Optional[Tuple[float, float, float, f
     img = cv2.imread(str(img_path))
     if img is None:
         raise RuntimeError(f"Cannot read exemplar image: {img_path}")
-    win = "Select 1 Exemplar Box (Drag & press ENTER/SPACE | ESC to cancel)"
+    h, w = img.shape[:2]
+    win = "Select 1 Exemplar Box (Drag box, ENTER/SPACE to confirm, r to reset, ESC to cancel)"
+
+    state = {"dragging": False, "start": None, "curr": None, "box": None}
+
+    def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
+        cx = max(0, min(x, w - 1))
+        cy = max(0, min(y, h - 1))
+        if event == cv2.EVENT_LBUTTONDOWN:
+            state["dragging"] = True
+            state["start"] = (cx, cy)
+            state["curr"] = (cx, cy)
+        elif event == cv2.EVENT_MOUSEMOVE and state["dragging"]:
+            state["curr"] = (cx, cy)
+        elif event == cv2.EVENT_LBUTTONUP and state["dragging"]:
+            state["dragging"] = False
+            sx, sy = state["start"]
+            x0, x1 = min(sx, cx), max(sx, cx)
+            y0, y1 = min(sy, cy), max(sy, cy)
+            if x1 - x0 > 3 and y1 - y0 > 3:
+                state["box"] = (float(x0), float(y0), float(x1), float(y1))
+
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-    x, y, w, h = cv2.selectROI(win, img, fromCenter=False, showCrosshair=True)
-    cv2.destroyWindow(win)
-    if w <= 0 or h <= 0:
-        return None
-    return (float(x), float(y), float(x + w), float(y + h))
+    cv2.setMouseCallback(win, on_mouse)
+
+    while True:
+        vis = img.copy()
+        if state["dragging"] and state["start"] and state["curr"]:
+            cv2.rectangle(vis, state["start"], state["curr"], (0, 200, 255), 2)
+        elif state["box"] is not None:
+            bx0, by0, bx1, by1 = [int(round(v)) for v in state["box"]]
+            cv2.rectangle(vis, (bx0, by0), (bx1, by1), (0, 255, 100), 2)
+            cv2.putText(
+                vis,
+                f"Box: ({bx0},{by0})-({bx1},{by1}) on {w}x{h} | ENTER to run",
+                (10, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 100),
+                2,
+                cv2.LINE_AA,
+            )
+        else:
+            cv2.putText(
+                vis,
+                f"Image {w}x{h}: Drag box around exemplar, then press ENTER/SPACE",
+                (10, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+
+        cv2.imshow(win, vis)
+        key = cv2.waitKey(20) & 0xFF
+        if key in (27, ord("q")):
+            cv2.destroyWindow(win)
+            return None
+        if key == ord("r"):
+            state["box"] = None
+        if key in (13, 10, ord(" ")) and state["box"] is not None:
+            cv2.destroyWindow(win)
+            logging.info("Selected exemplar box %s on image %dx%d", state["box"], w, h)
+            return state["box"]
 
 
 def draw_matches(
