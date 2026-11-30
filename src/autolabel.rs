@@ -67,8 +67,8 @@ impl Default for AutoLabelParams {
             // Multi-Prototype Background Bank & Contrastive Margin
             bg_num_prototypes: 8,
             bg_fg_exclude_cosine: 0.72,
-            l1_min_fg_bg_margin: 0.02,
-            l2_min_fg_bg_margin: 0.025,
+            l1_min_fg_bg_margin: 0.025,
+            l2_min_fg_bg_margin: 0.04,
 
             // Adaptive SAHI (triggers when exemplar < 5 cells) + SLIC boundary snapping
             sahi_auto: true,
