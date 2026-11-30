@@ -6,7 +6,7 @@ use tracing::{debug, info};
 use crate::error::{EdgeTamError, Result};
 use crate::model::mask_decoder::SamDecoderOutput;
 use crate::model::EdgeTamModel;
-use crate::types::{BoundingBox, Detection, Mask, PvsParams, SegmentationResult, VisualTrackParams};
+use crate::types::{BoundingBox, Detection, Mask, Point, PvsParams, SegmentationResult, VisualTrackParams};
 
 /// Single memory bank entry for a tracked object instance.
 #[derive(Debug, Clone)]
@@ -24,6 +24,9 @@ pub struct Masklet {
     pub cond_slots: Vec<MemorySlot>,
     pub non_cond_slots: VecDeque<MemorySlot>,
     pub last_bbox: BoundingBox,
+    pub last_mask_w: u32,
+    pub last_mask_h: u32,
+    pub last_centroid: Option<(f32, f32)>,
     pub last_iou: f32,
     pub frames_since_seen: usize,
 }
@@ -81,11 +84,15 @@ impl VisualTracker {
         let id = self.next_instance_id;
         self.next_instance_id += 1;
 
+        let centroid = mask_centroid(&det.mask.data, det.mask.width as usize, det.mask.height as usize);
         self.masklets.push(Masklet {
             instance_id: id,
             cond_slots: vec![slot],
             non_cond_slots: VecDeque::new(),
             last_bbox: det.bbox,
+            last_mask_w: det.mask.width,
+            last_mask_h: det.mask.height,
+            last_centroid: centroid,
             last_iou: det.iou_score,
             frames_since_seen: 0,
         });
@@ -115,31 +122,72 @@ impl VisualTracker {
             .broadcast_as((1, d, feat_h, feat_w))?
             .contiguous()?;
 
+        let img_sz = model.hparams.img_size as f32;
         let max_non_cond = model.hparams.num_maskmem.saturating_sub(1);
         let mut detections = Vec::with_capacity(self.masklets.len());
 
         for masklet in &mut self.masklets {
-            let (prompt, prompt_pos, num_ptrs) =
-                build_memory_prompt(model, masklet)?;
+            let bw_m = masklet.last_bbox.x1 - masklet.last_bbox.x0;
+            let bh_m = masklet.last_bbox.y1 - masklet.last_bbox.y0;
+            let dec_out = if bw_m > 1.0 && bh_m > 1.0 && masklet.last_mask_w > 0 && masklet.last_mask_h > 0 {
+                // Box + Centroid PVS Propagation: fast, spatially anchored, immune to cross-instance
+                // drift when multiple identical objects (e.g., 3 sheep) appear in the same frame.
+                let sx = img_sz / masklet.last_mask_w as f32;
+                let sy = img_sz / masklet.last_mask_h as f32;
+                let x0 = masklet.last_bbox.x0 * sx;
+                let y0 = masklet.last_bbox.y0 * sy;
+                let x1 = masklet.last_bbox.x1 * sx;
+                let y1 = masklet.last_bbox.y1 * sy;
+                let pad_x = ((x1 - x0) * 0.12).max(16.0);
+                let pad_y = ((y1 - y0) * 0.12).max(16.0);
+                let padded_box = BoundingBox {
+                    x0: (x0 - pad_x).clamp(0.0, img_sz),
+                    y0: (y0 - pad_y).clamp(0.0, img_sz),
+                    x1: (x1 + pad_x).clamp(0.0, img_sz),
+                    y1: (y1 + pad_y).clamp(0.0, img_sz),
+                };
+                let mut pos_points = Vec::new();
+                if let Some((cx, cy)) = masklet.last_centroid {
+                    pos_points.push(Point {
+                        x: (cx * sx).clamp(0.0, img_sz),
+                        y: (cy * sy).clamp(0.0, img_sz),
+                    });
+                }
+                let pvs = PvsParams {
+                    pos_points,
+                    neg_points: Vec::new(),
+                    bbox: Some(padded_box),
+                    multimask: false,
+                };
+                model.segment_pvs(fpn_feats, &pvs)?
+            } else {
+                let (prompt, prompt_pos, num_ptrs) = build_memory_prompt(model, masklet)?;
+                let conditioned = model.mem_attn.forward(
+                    pix_feat,
+                    &curr_pos,
+                    &prompt,
+                    &prompt_pos,
+                    None,
+                    num_ptrs,
+                )?;
+                model.decode_conditioned(&conditioned, fpn_feats)?
+            };
 
-            let conditioned = model.mem_attn.forward(
-                pix_feat,
-                &curr_pos,
-                &prompt,
-                &prompt_pos,
-                None,
-                num_ptrs,
-            )?;
-
-            let dec_out = model.decode_conditioned(&conditioned, fpn_feats)?;
             let (det, best_idx) = decoder_output_to_detection(
                 &dec_out,
                 Some(masklet.instance_id),
                 self.params.fill_hole_area,
             )?;
 
-            if det.iou_score >= self.params.assoc_iou_threshold {
+            if det.iou_score >= self.params.assoc_iou_threshold
+                && (det.bbox.x1 - det.bbox.x0) > 1.0
+                && (det.bbox.y1 - det.bbox.y0) > 1.0
+            {
                 masklet.last_bbox = det.bbox;
+                masklet.last_mask_w = det.mask.width;
+                masklet.last_mask_h = det.mask.height;
+                masklet.last_centroid =
+                    mask_centroid(&det.mask.data, det.mask.width as usize, det.mask.height as usize);
                 masklet.last_iou = det.iou_score;
                 masklet.frames_since_seen = 0;
 
@@ -265,6 +313,7 @@ pub fn decoder_output_to_detection(
         remove_small_components(&mut bin_mask, mw, mh, fill_hole_area, 0);
         remove_small_components(&mut bin_mask, mw, mh, fill_hole_area, 255);
     }
+    keep_largest_fg_component(&mut bin_mask, mw, mh);
 
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (mw, mh, 0usize, 0usize);
     let mut has_fg = false;
@@ -309,6 +358,68 @@ pub fn decoder_output_to_detection(
 }
 
 /// Remove connected components of `target_val` smaller than `area_threshold` by flipping to `255 - target_val`.
+fn mask_centroid(mask: &[u8], w: usize, h: usize) -> Option<(f32, f32)> {
+    let (mut sx, mut sy, mut cnt) = (0.0f64, 0.0f64, 0usize);
+    for (p, &v) in mask.iter().enumerate() {
+        if v > 0 {
+            sx += (p % w) as f64;
+            sy += (p / w) as f64;
+            cnt += 1;
+        }
+    }
+    let _ = h;
+    if cnt > 0 {
+        Some(((sx / cnt as f64) as f32, (sy / cnt as f64) as f32))
+    } else {
+        None
+    }
+}
+
+fn keep_largest_fg_component(mask: &mut [u8], w: usize, h: usize) {
+    let n = w * h;
+    let mut visited = vec![false; n];
+    let mut best: Vec<usize> = Vec::new();
+    let mut queue = Vec::new();
+
+    for start in 0..n {
+        if visited[start] || mask[start] == 0 {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        queue.push(start);
+        let mut head = 0;
+        while head < queue.len() {
+            let idx = queue[head];
+            head += 1;
+            let x = idx % w;
+            let y = idx / w;
+            let nbrs = [
+                (x > 0).then(|| idx - 1),
+                (x + 1 < w).then(|| idx + 1),
+                (y > 0).then(|| idx - w),
+                (y + 1 < h).then(|| idx + w),
+            ];
+            for nb in nbrs.into_iter().flatten() {
+                if !visited[nb] && mask[nb] > 0 {
+                    visited[nb] = true;
+                    queue.push(nb);
+                }
+            }
+        }
+        if queue.len() > best.len() {
+            best = queue.clone();
+        }
+    }
+
+    if !best.is_empty() {
+        mask.fill(0);
+        for idx in best {
+            mask[idx] = 255;
+        }
+    }
+}
+
 fn remove_small_components(
     mask: &mut [u8],
     w: usize,
