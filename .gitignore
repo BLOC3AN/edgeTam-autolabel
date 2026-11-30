@@ -39,3 +39,5 @@ data/
 
 # ImGui runtime layout
 imgui.ini
+target/
+.env

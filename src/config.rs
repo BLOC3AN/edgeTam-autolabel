@@ -1,0 +1,57 @@
+use std::env;
+use std::path::PathBuf;
+use tracing::{debug, info};
+
+use crate::error::{EdgeTamError, Result};
+
+/// Runtime configuration loaded from `.env` and process environment.
+#[derive(Debug, Clone)]
+pub struct EdgeTamConfig {
+    pub device: String,
+    pub gpu_index: usize,
+    pub img_size: usize,
+    pub model_path: PathBuf,
+    pub rust_log: String,
+}
+
+impl EdgeTamConfig {
+    /// Load configuration from `.env` (if present) and environment variables.
+    pub fn from_env() -> Result<Self> {
+        match dotenvy::dotenv() {
+            Ok(path) => debug!(?path, "loaded .env configuration"),
+            Err(dotenvy::Error::Io(_)) => debug!("no .env file found, using process env"),
+            Err(err) => return Err(EdgeTamError::Config(err.to_string())),
+        }
+
+        let device = env::var("EDGETAM_DEVICE").unwrap_or_else(|_| "cuda".to_string());
+        let gpu_index = env::var("EDGETAM_GPU_INDEX")
+            .unwrap_or_else(|_| "0".to_string())
+            .parse::<usize>()
+            .map_err(|e| EdgeTamError::Config(format!("invalid EDGETAM_GPU_INDEX: {e}")))?;
+        let img_size = env::var("EDGETAM_IMG_SIZE")
+            .unwrap_or_else(|_| "1024".to_string())
+            .parse::<usize>()
+            .map_err(|e| EdgeTamError::Config(format!("invalid EDGETAM_IMG_SIZE: {e}")))?;
+        let model_path = PathBuf::from(
+            env::var("EDGETAM_MODEL_PATH")
+                .unwrap_or_else(|_| "./models/edgetam.safetensors".to_string()),
+        );
+        let rust_log = env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
+
+        info!(
+            device = %device,
+            gpu_index,
+            img_size,
+            model_path = %model_path.display(),
+            "EdgeTAM configuration initialized"
+        );
+
+        Ok(Self {
+            device,
+            gpu_index,
+            img_size,
+            model_path,
+            rust_log,
+        })
+    }
+}
