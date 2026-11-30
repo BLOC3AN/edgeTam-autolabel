@@ -1,6 +1,6 @@
 # EdgeTAM AutoLabel (Pure Rust Engine)
 
-Pure Rust inference & one-shot auto-labeling engine for **EdgeTAM** + **OSNet x0.25 INT8**, powered by [Candle](https://github.com/huggingface/candle) (CPU & CUDA) and [Axum](https://github.com/tokio-rs/axum).
+Pure Rust inference & one-shot auto-labeling engine for **EdgeTAM** + **DINOv3 ViT-S/16** + **OSNet x0.25 INT8**, powered by [Candle](https://github.com/huggingface/candle) (CPU & CUDA) and [Axum](https://github.com/tokio-rs/axum).
 
 No C/C++ build dependencies (`CMake`, `ggml`, submodules) and no Python/PyTorch runtime required on the inference server.
 
@@ -16,11 +16,15 @@ No C/C++ build dependencies (`CMake`, `ggml`, submodules) and no Python/PyTorch 
 - **OSNet x0.25 INT8 Re-ID (`src/osnet.rs`):**
   - `MaskCropper`: removes background using EdgeTAM masks (replaces background with ImageNet mean) before resizing to `128×256`
   - `QuantizedConv2d` symmetric INT8 weights (~126 KB backbone in memory) with F32 embedding head (512-dim L2-normalized)
+- **DINOv3 ViT-S/16 Dense Semantic Encoder (`src/dinov3.rs`):**
+  - Pure Rust Candle implementation of `dinov3-vits16-pretrain-lvd1689m` (`384`-dim, `12` layers, `6` heads, `patch_size=16`, `4` register tokens, `2D Axial RoPE`, `LayerScale`)
+  - Shared single-pass dense feature map (`40×40×384` at `640×640`) across all objects in a session; gracefully falls back to EdgeTAM FPN if `DINOV3_MODEL_PATH` is unset
 - **2-Layer Multi-Session & Multi-Object One-Shot AutoLabel (`src/autolabel.rs`):**
   - **Multi-Session (`session_id` + TTL):** Each user/job has an isolated session in `AutoLabelSessionManager` with automatic TTL cleanup (`SESSION_TTL_SECS=1800` by default) and `DELETE /autolabel/session/{session_id}`.
-  - **Multi-Object (`object_id`):** Enroll multiple objects in 1 image (`exemplars: [{ object_id, bbox }]`); **RepViT + FPN runs once per image** and is shared across all objects, followed by cross-object overlap resolution (IoU > 0.50 keeps the highest `s_final`).
-  - **Layer 1 (High-Recall Proposal):** Scale-adaptive dynamic peak detection + priority-flood watershed on `fpn_feats[2]`
-  - **Layer 2 (Verification & Refinement):** Largest-component mask cleanup + PVS pass-2 tight-box refinement (with centroid prompt) + strict ref verification (`s_fpn`, `s_reid`, `s_scale`, relative margin & NMS)
+  - **Multi-Object (`object_id`):** Enroll multiple objects in 1 image (`exemplars: [{ object_id, bbox }]`); **EdgeTAM + DINOv3 run once per image** and are shared across all objects, followed by cross-object overlap resolution (IoU > 0.50 keeps the highest `s_final`).
+  - **Multi-Prototype Background Bank:** Extracts up to 8 diverse background centroids (`Farthest-Point Sampling + spherical K-Means`) from outside the exemplar mask while filtering out duplicate foreground copies (`cos > 0.72`).
+  - **Layer 1 (Contrastive Proposal):** Foreground-vs-background contrastive heatmap (`s_fg - s_bg`) + scale-adaptive dynamic peak detection + priority-flood watershed.
+  - **Layer 2 (Verification & Refinement):** Largest-component mask cleanup + PVS pass-2 tight-box refinement (with centroid prompt) + discriminative `s_fg - s_bg` gate + strict ref verification (`s_fpn`, `s_bg`, `s_reid`, `s_scale`, relative margin & NMS).
 - **Extra Vision Utilities:**
   - Pure Rust **SLIC superpixels** (`src/slic.rs`, `POST /slic`)
   - Zero-shot **Find Similar Objects** (`src/similar.rs`, `POST /find_similar`)
@@ -57,6 +61,7 @@ Key variables:
 - `EDGETAM_DEVICE=cuda` (`cuda` or `cpu`)
 - `EDGETAM_IMG_SIZE=640`
 - `EDGETAM_MODEL_PATH=./models/edgetam.safetensors`
+- `DINOV3_MODEL_PATH=./models/dinov3_vits16.safetensors`
 - `SERVER_HOST=127.0.0.1`
 - `SERVER_PORT=8091`
 - `SESSION_TTL_SECS=1800`
