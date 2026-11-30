@@ -16,7 +16,8 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, Point, PvsParams, VisualTrackParams,
+    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, Point, PvsParams, SlicParams,
+    SlicSegmenter, VisualTrackParams,
 };
 
 #[derive(Clone)]
@@ -114,6 +115,66 @@ fn to_dto(det: &Detection) -> Result<DetectionDto, ApiError> {
 fn decode_image_b64(b64: &str) -> Result<Vec<u8>, ApiError> {
     B64.decode(b64.trim())
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid base64 image: {e}")))
+}
+
+
+#[derive(Deserialize)]
+struct SlicRequest {
+    image_base64: String,
+    #[serde(default = "default_slic_k")]
+    num_superpixels: usize,
+    #[serde(default = "default_slic_compactness")]
+    compactness: f32,
+    #[serde(default = "default_slic_iterations")]
+    iterations: usize,
+}
+
+fn default_slic_k() -> usize {
+    800
+}
+fn default_slic_compactness() -> f32 {
+    20.0
+}
+fn default_slic_iterations() -> usize {
+    10
+}
+
+#[derive(Serialize)]
+struct SlicResponse {
+    width: u32,
+    height: u32,
+    num_superpixels: usize,
+    boundary_png_base64: String,
+    latency_ms: f64,
+}
+
+async fn slic_segment(Json(req): Json<SlicRequest>) -> Result<Json<SlicResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let params = SlicParams {
+        num_superpixels: req.num_superpixels,
+        compactness: req.compactness,
+        iterations: req.iterations,
+    };
+
+    let res = tokio::task::spawn_blocking(move || SlicSegmenter::segment_image_bytes(&img_bytes, &params))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join error: {e}")))??;
+
+    let img: ImageBuffer<Luma<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(res.width, res.height, res.boundary_mask)
+            .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid boundary buffer".into()))?;
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(SlicResponse {
+        width: res.width,
+        height: res.height,
+        num_superpixels: res.num_superpixels,
+        boundary_png_base64: B64.encode(buf.into_inner()),
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -238,6 +299,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/track/init", post(track_init))
         .route("/track/propagate", post(track_propagate))
         .route("/track/reset", post(track_reset))
+        .route("/slic", post(slic_segment))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 
