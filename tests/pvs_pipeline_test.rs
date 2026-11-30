@@ -18,6 +18,7 @@ fn small_hparams() -> EdgeTamHyperParams {
         sam_iou_head_depth: 3,
         sam_mlp_dim: 512,
         pred_obj_scores: true,
+        ..Default::default()
     }
 }
 

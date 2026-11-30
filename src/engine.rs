@@ -7,12 +7,13 @@ use tracing::{debug, info};
 use crate::config::EdgeTamConfig;
 use crate::error::{EdgeTamError, Result};
 use crate::model::{EdgeTamHyperParams, EdgeTamModel};
-use crate::types::{BoundingBox, Detection, Mask, PvsParams, SegmentationResult};
+use crate::tracker::{decoder_output_to_detection, VisualTracker};
+use crate::types::{Detection, PvsParams, SegmentationResult, VisualTrackParams};
 
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// High-level EdgeTAM inference engine encapsulating device, configuration, model, and state.
+/// High-level EdgeTAM inference engine encapsulating device, configuration, model, and tracker.
 #[derive(Debug)]
 pub struct EdgeTamEngine {
     pub config: EdgeTamConfig,
@@ -20,6 +21,7 @@ pub struct EdgeTamEngine {
     pub model: Option<EdgeTamModel>,
     pub cached_fpn_feats: Option<Vec<Tensor>>,
     pub orig_size: Option<(u32, u32)>,
+    pub tracker: Option<VisualTracker>,
 }
 
 impl EdgeTamEngine {
@@ -32,6 +34,7 @@ impl EdgeTamEngine {
             model: None,
             cached_fpn_feats: None,
             orig_size: None,
+            tracker: None,
         })
     }
 
@@ -121,68 +124,51 @@ impl EdgeTamEngine {
             .ok_or_else(|| EdgeTamError::InvalidState("image not encoded".into()))?;
 
         let dec_out = model.segment_pvs(fpn_feats, params)?;
-        let ious = dec_out.iou_pred.squeeze(0)?.to_vec1::<f32>()?;
-        let obj_logit = dec_out.obj_score.flatten_all()?.to_vec1::<f32>()?[0];
-        let obj_score = 1.0 / (1.0 + (-obj_logit).exp());
+        let (det, _) = decoder_output_to_detection(&dec_out, None, 16)?;
+        Ok(SegmentationResult {
+            detections: vec![det],
+        })
+    }
 
-        let (_, n_masks, mh, mw) = dec_out.masks.dims4()?;
-        let indices: Vec<usize> = if params.multimask && n_masks > 1 {
-            (1..n_masks).collect()
-        } else {
-            vec![0]
-        };
+    /// Initialize or reset the visual tracker.
+    pub fn init_tracker(&mut self, params: VisualTrackParams) {
+        self.tracker = Some(VisualTracker::new(params));
+    }
 
-        let mut detections = Vec::with_capacity(indices.len());
-        for idx in indices {
-            let logits = dec_out
-                .masks
-                .narrow(1, idx, 1)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let mut bin_mask = vec![0u8; mh * mw];
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (mw, mh, 0usize, 0usize);
-            let mut has_fg = false;
-            for (p, &v) in logits.iter().enumerate() {
-                if v > 0.0 {
-                    bin_mask[p] = 255;
-                    let y = p / mw;
-                    let x = p % mw;
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                    has_fg = true;
-                }
-            }
+    /// Add a new tracked instance from PVS prompts on the currently encoded image.
+    pub fn tracker_add_instance(&mut self, pvs_params: &PvsParams) -> Result<Detection> {
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
+        let fpn_feats = self
+            .cached_fpn_feats
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("image not encoded".into()))?;
+        let tracker = self
+            .tracker
+            .as_mut()
+            .ok_or_else(|| EdgeTamError::InvalidState("tracker not initialized".into()))?;
 
-            let bbox = if has_fg {
-                BoundingBox {
-                    x0: min_x as f32,
-                    y0: min_y as f32,
-                    x1: (max_x + 1) as f32,
-                    y1: (max_y + 1) as f32,
-                }
-            } else {
-                BoundingBox::default()
-            };
+        tracker.add_instance(model, fpn_feats, pvs_params)
+    }
 
-            let iou_score = ious[idx];
-            detections.push(Detection {
-                bbox,
-                score: iou_score * obj_score,
-                iou_score,
-                instance_id: None,
-                mask: Mask {
-                    width: mw as u32,
-                    height: mh as u32,
-                    iou_score,
-                    obj_score,
-                    instance_id: None,
-                    data: bin_mask,
-                },
-            });
-        }
+    /// Encode the next frame and propagate all tracked instances.
+    pub fn propagate_frame_path<P: AsRef<Path>>(&mut self, path: P) -> Result<SegmentationResult> {
+        self.encode_image_path(path)?;
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
+        let fpn_feats = self
+            .cached_fpn_feats
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("image not encoded".into()))?;
+        let tracker = self
+            .tracker
+            .as_mut()
+            .ok_or_else(|| EdgeTamError::InvalidState("tracker not initialized".into()))?;
 
-        Ok(SegmentationResult { detections })
+        tracker.propagate_frame(model, fpn_feats)
     }
 }
