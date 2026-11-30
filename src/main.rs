@@ -14,8 +14,8 @@ struct Cli {
 }
 
 fn init_logging(default_filter: &str) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
@@ -32,9 +32,9 @@ fn main() -> Result<()> {
         }
     };
 
-    info!(device = ?engine.model.device, img_size = engine.model.img_size, "EdgeTAM engine ready");
+    info!(device = ?engine.device, img_size = engine.config.img_size, "EdgeTAM engine ready");
     if cli.check {
-        println!("EdgeTAM Rust engine initialized on {:?}", engine.model.device);
+        println!("EdgeTAM Rust engine initialized on {:?}", engine.device);
     }
 
     Ok(())
