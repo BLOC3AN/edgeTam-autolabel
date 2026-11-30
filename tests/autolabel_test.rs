@@ -33,3 +33,21 @@ fn test_mask_mapped_fpn_proto_ignores_background() {
     let _ = Tensor::zeros((1, 4, 4, 4), candle_core::DType::F32, &Device::Cpu).unwrap();
     let _ = BoundingBox::default();
 }
+
+#[test]
+fn test_session_manager_ttl_cleanup() {
+    use edgetam::{AutoLabelSession, AutoLabelSessionManager};
+    use std::time::Duration;
+
+    let mut mgr = AutoLabelSessionManager::new();
+    mgr.sessions.insert("s1".into(), AutoLabelSession::new());
+    mgr.sessions.insert("s2".into(), AutoLabelSession::new());
+    assert_eq!(mgr.sessions.len(), 2);
+
+    assert!(mgr.remove_session("s1"));
+    assert_eq!(mgr.sessions.len(), 1);
+
+    // Non-zero TTL should keep fresh session
+    assert_eq!(mgr.cleanup_expired(Duration::from_secs(60)), 0);
+    assert_eq!(mgr.sessions.len(), 1);
+}

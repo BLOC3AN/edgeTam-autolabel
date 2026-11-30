@@ -1,31 +1,31 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use image::{ImageFormat, Luma, ImageBuffer};
+use image::{ImageBuffer, ImageFormat, Luma};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    AutoLabelParams, BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine,
-    FindSimilarParams, MaskCropper, OneShotAutoLabeler, OsNetInt8, Point, PvsParams,
-    SlicParams, SlicSegmenter, VisualTrackParams,
+    AutoLabelParams, AutoLabelSessionManager, BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine,
+    FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams, SlicParams, SlicSegmenter,
+    VisualTrackParams,
 };
 
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Mutex<EdgeTamEngine>>,
     osnet: Arc<OsNetInt8>,
-    autolabeler: Arc<Mutex<OneShotAutoLabeler>>,
+    sessions: Arc<Mutex<AutoLabelSessionManager>>,
 }
 
 struct ApiError(StatusCode, String);
@@ -50,6 +50,7 @@ struct HealthResponse {
     device: String,
     model_loaded: bool,
     img_size: usize,
+    active_sessions: usize,
 }
 
 #[derive(Deserialize)]
@@ -93,34 +94,6 @@ struct PropagateResponse {
     latency_ms: f64,
 }
 
-fn encode_mask_png_base64(det: &Detection) -> Result<String, ApiError> {
-    let img: ImageBuffer<Luma<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(det.mask.width, det.mask.height, det.mask.data.clone())
-            .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid mask buffer".into()))?;
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(B64.encode(buf.into_inner()))
-}
-
-fn to_dto(det: &Detection) -> Result<DetectionDto, ApiError> {
-    Ok(DetectionDto {
-        bbox: det.bbox,
-        score: det.score,
-        iou_score: det.iou_score,
-        instance_id: det.instance_id,
-        mask_width: det.mask.width,
-        mask_height: det.mask.height,
-        mask_png_base64: encode_mask_png_base64(det)?,
-    })
-}
-
-fn decode_image_b64(b64: &str) -> Result<Vec<u8>, ApiError> {
-    B64.decode(b64.trim())
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid base64 image: {e}")))
-}
-
-
 #[derive(Deserialize)]
 struct SlicRequest {
     image_base64: String,
@@ -151,36 +124,6 @@ struct SlicResponse {
     latency_ms: f64,
 }
 
-async fn slic_segment(Json(req): Json<SlicRequest>) -> Result<Json<SlicResponse>, ApiError> {
-    let t0 = Instant::now();
-    let img_bytes = decode_image_b64(&req.image_base64)?;
-    let params = SlicParams {
-        num_superpixels: req.num_superpixels,
-        compactness: req.compactness,
-        iterations: req.iterations,
-    };
-
-    let res = tokio::task::spawn_blocking(move || SlicSegmenter::segment_image_bytes(&img_bytes, &params))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join error: {e}")))??;
-
-    let img: ImageBuffer<Luma<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(res.width, res.height, res.boundary_mask)
-            .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid boundary buffer".into()))?;
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(SlicResponse {
-        width: res.width,
-        height: res.height,
-        num_superpixels: res.num_superpixels,
-        boundary_png_base64: B64.encode(buf.into_inner()),
-        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }))
-}
-
-
 #[derive(Deserialize)]
 struct FindSimilarRequest {
     image_base64: Option<String>,
@@ -210,41 +153,6 @@ struct FindSimilarResponse {
     latency_ms: f64,
 }
 
-async fn find_similar(
-    State(state): State<AppState>,
-    Json(req): Json<FindSimilarRequest>,
-) -> Result<Json<FindSimilarResponse>, ApiError> {
-    let t0 = Instant::now();
-    let img_bytes = match req.image_base64 {
-        Some(ref b64) => Some(decode_image_b64(b64)?),
-        None => None,
-    };
-
-    let mut params = FindSimilarParams::with_exemplar(req.exemplar_box);
-    params.cosine_threshold = req.cosine_threshold;
-    params.peak_ratio = req.peak_ratio;
-
-    let mut eng = state.engine.lock().await;
-    if let Some(bytes) = img_bytes {
-        eng.encode_image_bytes(&bytes)?;
-    }
-    let items = eng.find_similar(&params)?;
-
-    let mut proposals = Vec::with_capacity(items.len());
-    for (det, cosine_score) in items {
-        proposals.push(SimilarProposalDto {
-            detection: to_dto(&det)?,
-            cosine_score,
-        });
-    }
-
-    Ok(Json(FindSimilarResponse {
-        proposals,
-        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }))
-}
-
-
 #[derive(Deserialize)]
 struct ReidExtractRequest {
     image_base64: String,
@@ -259,89 +167,56 @@ struct ReidExtractResponse {
     latency_ms: f64,
 }
 
-async fn reid_extract(
-    State(state): State<AppState>,
-    Json(req): Json<ReidExtractRequest>,
-) -> Result<Json<ReidExtractResponse>, ApiError> {
-    let t0 = Instant::now();
-    let img_bytes = decode_image_b64(&req.image_base64)?;
-    let dyn_img = image::load_from_memory(&img_bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
-
-    let (mask_data, mask_w, mask_h) = if let Some(m_b64) = req.mask_png_base64 {
-        let m_bytes = decode_image_b64(&m_b64)?;
-        let m_img = image::load_from_memory(&m_bytes)
-            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid mask png: {e}")))?
-            .to_luma8();
-        let (mw, mh) = (m_img.width(), m_img.height());
-        (m_img.into_raw(), mw, mh)
-    } else {
-        let mut eng = state.engine.lock().await;
-        eng.encode_image_bytes(&img_bytes)?;
-        let img_sz = eng.config.img_size as f32;
-        let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
-        let scaled_box = BoundingBox {
-            x0: req.bbox.x0 * img_sz / iw,
-            y0: req.bbox.y0 * img_sz / ih,
-            x1: req.bbox.x1 * img_sz / iw,
-            y1: req.bbox.y1 * img_sz / ih,
-        };
-        let pvs = PvsParams {
-            pos_points: Vec::new(),
-            neg_points: Vec::new(),
-            bbox: Some(scaled_box),
-            multimask: false,
-        };
-        let res = eng.segment_pvs(&pvs)?;
-        let det = res.detections.into_iter().next().ok_or_else(|| {
-            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "no mask returned by EdgeTAM".into())
-        })?;
-        (det.mask.data, det.mask.width, det.mask.height)
-    };
-
-    let (crop_t, fg_ratio) = MaskCropper::extract_masked_crop(
-        &dyn_img,
-        &req.bbox,
-        &mask_data,
-        mask_w,
-        mask_h,
-        state.osnet.input_w,
-        state.osnet.input_h,
-        &state.osnet.device,
-    )?;
-    let emb = state.osnet.forward(&crop_t).map_err(edgetam::EdgeTamError::from)?;
-    let embedding = emb.squeeze(0).map_err(edgetam::EdgeTamError::from)?
-        .to_vec1::<f32>().map_err(edgetam::EdgeTamError::from)?;
-
-    Ok(Json(ReidExtractResponse {
-        embedding,
-        fg_ratio,
-        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }))
+fn default_session_id() -> String {
+    "default".to_string()
 }
 
+#[derive(Deserialize)]
+struct ExemplarItem {
+    object_id: usize,
+    bbox: BoundingBox,
+}
 
 #[derive(Deserialize)]
 struct AutoLabelEnrollRequest {
+    #[serde(default = "default_session_id")]
+    session_id: String,
     image_base64: String,
-    exemplar_box: BoundingBox,
+    /// Multi-object enrollment: list of `{ object_id, bbox }`.
+    #[serde(default)]
+    exemplars: Vec<ExemplarItem>,
+    /// Backward-compatible single exemplar box (assigned `object_id = 0`).
+    exemplar_box: Option<BoundingBox>,
     params: Option<AutoLabelParams>,
 }
 
 #[derive(Serialize)]
+struct EnrolledObjectDto {
+    object_id: usize,
+    detection: DetectionDto,
+}
+
+#[derive(Serialize)]
 struct AutoLabelEnrollResponse {
-    gallery_size: usize,
-    exemplar_detection: DetectionDto,
+    session_id: String,
+    enrolled: Vec<EnrolledObjectDto>,
+    /// Convenience field for single-object callers.
+    exemplar_detection: Option<DetectionDto>,
     latency_ms: f64,
 }
 
 #[derive(Deserialize)]
 struct AutoLabelPredictRequest {
+    #[serde(default = "default_session_id")]
+    session_id: String,
     image_base64: String,
+    /// Optional subset of object_ids to predict; if omitted, predicts all enrolled objects in session.
+    object_ids: Option<Vec<usize>>,
 }
 
 #[derive(Serialize)]
 struct AutoLabelMatchDto {
+    object_id: usize,
     detection: DetectionDto,
     s_fpn: f32,
     s_reid: f32,
@@ -350,72 +225,47 @@ struct AutoLabelMatchDto {
 
 #[derive(Serialize)]
 struct AutoLabelPredictResponse {
+    session_id: String,
     matches: Vec<AutoLabelMatchDto>,
-    gallery_size: usize,
     latency_ms: f64,
 }
 
-async fn autolabel_enroll(
-    State(state): State<AppState>,
-    Json(req): Json<AutoLabelEnrollRequest>,
-) -> Result<Json<AutoLabelEnrollResponse>, ApiError> {
-    let t0 = Instant::now();
-    let img_bytes = decode_image_b64(&req.image_base64)?;
-    let dyn_img = image::load_from_memory(&img_bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
-
-    let mut eng = state.engine.lock().await;
-    let mut al = state.autolabeler.lock().await;
-    if let Some(p) = req.params {
-        al.params = p;
-    }
-    let det = al.enroll(&mut eng, &state.osnet, &dyn_img, req.exemplar_box)?;
-    let dto = to_dto(&det)?;
-
-    Ok(Json(AutoLabelEnrollResponse {
-        gallery_size: al.gallery.len(),
-        exemplar_detection: dto,
-        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }))
+fn encode_mask_png_base64(det: &Detection) -> Result<String, ApiError> {
+    let img: ImageBuffer<Luma<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(det.mask.width, det.mask.height, det.mask.data.clone())
+            .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid mask buffer".into()))?;
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(B64.encode(buf.into_inner()))
 }
 
-async fn autolabel_predict(
-    State(state): State<AppState>,
-    Json(req): Json<AutoLabelPredictRequest>,
-) -> Result<Json<AutoLabelPredictResponse>, ApiError> {
-    let t0 = Instant::now();
-    let img_bytes = decode_image_b64(&req.image_base64)?;
-    let dyn_img = image::load_from_memory(&img_bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
+fn to_dto(det: &Detection) -> Result<DetectionDto, ApiError> {
+    Ok(DetectionDto {
+        bbox: det.bbox,
+        score: det.score,
+        iou_score: det.iou_score,
+        instance_id: det.instance_id,
+        mask_width: det.mask.width,
+        mask_height: det.mask.height,
+        mask_png_base64: encode_mask_png_base64(det)?,
+    })
+}
 
-    let eng = state.engine.lock().await;
-    let mut al = state.autolabeler.lock().await;
-    let items = al.predict_image(&eng, &state.osnet, &dyn_img)?;
-
-    let mut matches = Vec::with_capacity(items.len());
-    for m in items {
-        matches.push(AutoLabelMatchDto {
-            detection: to_dto(&m.detection)?,
-            s_fpn: m.s_fpn,
-            s_reid: m.s_reid,
-            s_final: m.s_final,
-        });
-    }
-
-    Ok(Json(AutoLabelPredictResponse {
-        matches,
-        gallery_size: al.gallery.len(),
-        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }))
+fn decode_image_b64(b64: &str) -> Result<Vec<u8>, ApiError> {
+    B64.decode(b64.trim())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid base64 image: {e}")))
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let eng = state.engine.lock().await;
+    let active_sessions = state.sessions.lock().await.sessions.len();
     Json(HealthResponse {
         status: "ok",
         device: format!("{:?}", eng.device),
         model_loaded: eng.model.is_some(),
         img_size: eng.config.img_size,
+        active_sessions,
     })
 }
 
@@ -503,6 +353,252 @@ async fn track_reset(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "reset" }))
 }
 
+async fn slic_segment(Json(req): Json<SlicRequest>) -> Result<Json<SlicResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let params = SlicParams {
+        num_superpixels: req.num_superpixels,
+        compactness: req.compactness,
+        iterations: req.iterations,
+    };
+
+    let res = tokio::task::spawn_blocking(move || SlicSegmenter::segment_image_bytes(&img_bytes, &params))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join error: {e}")))??;
+
+    let img: ImageBuffer<Luma<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(res.width, res.height, res.boundary_mask)
+            .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid boundary buffer".into()))?;
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(SlicResponse {
+        width: res.width,
+        height: res.height,
+        num_superpixels: res.num_superpixels,
+        boundary_png_base64: B64.encode(buf.into_inner()),
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn find_similar(
+    State(state): State<AppState>,
+    Json(req): Json<FindSimilarRequest>,
+) -> Result<Json<FindSimilarResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = match req.image_base64 {
+        Some(ref b64) => Some(decode_image_b64(b64)?),
+        None => None,
+    };
+
+    let mut params = FindSimilarParams::with_exemplar(req.exemplar_box);
+    params.cosine_threshold = req.cosine_threshold;
+    params.peak_ratio = req.peak_ratio;
+
+    let mut eng = state.engine.lock().await;
+    if let Some(bytes) = img_bytes {
+        eng.encode_image_bytes(&bytes)?;
+    }
+    let items = eng.find_similar(&params)?;
+
+    let mut proposals = Vec::with_capacity(items.len());
+    for (det, cosine_score) in items {
+        proposals.push(SimilarProposalDto {
+            detection: to_dto(&det)?,
+            cosine_score,
+        });
+    }
+
+    Ok(Json(FindSimilarResponse {
+        proposals,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn reid_extract(
+    State(state): State<AppState>,
+    Json(req): Json<ReidExtractRequest>,
+) -> Result<Json<ReidExtractResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let dyn_img = image::load_from_memory(&img_bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
+
+    let (mask_data, mask_w, mask_h) = if let Some(m_b64) = req.mask_png_base64 {
+        let m_bytes = decode_image_b64(&m_b64)?;
+        let m_img = image::load_from_memory(&m_bytes)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid mask png: {e}")))?
+            .to_luma8();
+        let (mw, mh) = (m_img.width(), m_img.height());
+        (m_img.into_raw(), mw, mh)
+    } else {
+        let mut eng = state.engine.lock().await;
+        eng.encode_image_bytes(&img_bytes)?;
+        let img_sz = eng.config.img_size as f32;
+        let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
+        let scaled_box = BoundingBox {
+            x0: req.bbox.x0 * img_sz / iw,
+            y0: req.bbox.y0 * img_sz / ih,
+            x1: req.bbox.x1 * img_sz / iw,
+            y1: req.bbox.y1 * img_sz / ih,
+        };
+        let pvs = PvsParams {
+            pos_points: Vec::new(),
+            neg_points: Vec::new(),
+            bbox: Some(scaled_box),
+            multimask: false,
+        };
+        let res = eng.segment_pvs(&pvs)?;
+        let det = res.detections.into_iter().next().ok_or_else(|| {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "no mask returned by EdgeTAM".into())
+        })?;
+        (det.mask.data, det.mask.width, det.mask.height)
+    };
+
+    let (crop_t, fg_ratio) = MaskCropper::extract_masked_crop(
+        &dyn_img,
+        &req.bbox,
+        &mask_data,
+        mask_w,
+        mask_h,
+        state.osnet.input_w,
+        state.osnet.input_h,
+        &state.osnet.device,
+    )?;
+    let emb = state.osnet.forward(&crop_t).map_err(edgetam::EdgeTamError::from)?;
+    let embedding = emb
+        .squeeze(0)
+        .map_err(edgetam::EdgeTamError::from)?
+        .to_vec1::<f32>()
+        .map_err(edgetam::EdgeTamError::from)?;
+
+    Ok(Json(ReidExtractResponse {
+        embedding,
+        fg_ratio,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn autolabel_enroll(
+    State(state): State<AppState>,
+    Json(req): Json<AutoLabelEnrollRequest>,
+) -> Result<Json<AutoLabelEnrollResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let dyn_img = image::load_from_memory(&img_bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
+
+    let mut pairs: Vec<(usize, BoundingBox)> = req
+        .exemplars
+        .into_iter()
+        .map(|item| (item.object_id, item.bbox))
+        .collect();
+    if pairs.is_empty() {
+        if let Some(b) = req.exemplar_box {
+            pairs.push((0, b));
+        } else {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "provide `exemplars` list or `exemplar_box`".into(),
+            ));
+        }
+    }
+
+    let eng = state.engine.lock().await;
+    let mut mgr = state.sessions.lock().await;
+    let enrolled_raw = mgr.enroll_batch(
+        &req.session_id,
+        &eng,
+        &state.osnet,
+        &dyn_img,
+        &pairs,
+        req.params,
+    )?;
+
+    let mut enrolled = Vec::with_capacity(enrolled_raw.len());
+    for (object_id, det) in &enrolled_raw {
+        enrolled.push(EnrolledObjectDto {
+            object_id: *object_id,
+            detection: to_dto(det)?,
+        });
+    }
+    let exemplar_detection = enrolled_raw.first().map(|(_, d)| to_dto(d)).transpose()?;
+
+    Ok(Json(AutoLabelEnrollResponse {
+        session_id: req.session_id,
+        enrolled,
+        exemplar_detection,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn autolabel_predict(
+    State(state): State<AppState>,
+    Json(req): Json<AutoLabelPredictRequest>,
+) -> Result<Json<AutoLabelPredictResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let dyn_img = image::load_from_memory(&img_bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
+
+    let eng = state.engine.lock().await;
+    let mut mgr = state.sessions.lock().await;
+    let items = mgr.predict_session(
+        &req.session_id,
+        &eng,
+        &state.osnet,
+        &dyn_img,
+        req.object_ids.as_deref(),
+    )?;
+
+    let mut matches = Vec::with_capacity(items.len());
+    for m in items {
+        matches.push(AutoLabelMatchDto {
+            object_id: m.object_id,
+            detection: to_dto(&m.detection)?,
+            s_fpn: m.s_fpn,
+            s_reid: m.s_reid,
+            s_final: m.s_final,
+        });
+    }
+
+    Ok(Json(AutoLabelPredictResponse {
+        session_id: req.session_id,
+        matches,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+async fn autolabel_delete_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Json<serde_json::Value> {
+    let removed = state.sessions.lock().await.remove_session(&session_id);
+    Json(serde_json::json!({ "session_id": session_id, "removed": removed }))
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("shutdown signal received, draining server");
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = EdgeTamConfig::from_env()?;
@@ -511,6 +607,8 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let bind_addr = format!("{}:{}", config.server_host, config.server_port);
+    let session_ttl = Duration::from_secs(config.session_ttl_secs);
+
     let mut engine = EdgeTamEngine::new(config)?;
     if engine.config.model_path.exists() {
         engine.load_model()?;
@@ -526,12 +624,31 @@ async fn main() -> anyhow::Result<()> {
         OsNetInt8::from_safetensors(osnet_path, &engine.device)?
     } else {
         tracing::warn!(path = %osnet_path.display(), "OSNet weights not found; initializing zeroed OsNetInt8");
-        OsNetInt8::from_var_builder(candle_nn::VarBuilder::zeros(candle_core::DType::F32, &engine.device))?
+        OsNetInt8::from_var_builder(candle_nn::VarBuilder::zeros(
+            candle_core::DType::F32,
+            &engine.device,
+        ))?
     };
+
+    let sessions = Arc::new(Mutex::new(AutoLabelSessionManager::new()));
+    {
+        let sessions_bg = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let evicted = sessions_bg.lock().await.cleanup_expired(session_ttl);
+                if evicted > 0 {
+                    info!(evicted, ttl_secs = session_ttl.as_secs(), "evicted expired autolabel sessions");
+                }
+            }
+        });
+    }
+
     let state = AppState {
         engine: Arc::new(Mutex::new(engine)),
         osnet: Arc::new(osnet),
-        autolabeler: Arc::new(Mutex::new(OneShotAutoLabeler::new(AutoLabelParams::default()))),
+        sessions,
     };
 
     let app = Router::new()
@@ -545,11 +662,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/reid/extract", post(reid_extract))
         .route("/autolabel/enroll", post(autolabel_enroll))
         .route("/autolabel/predict", post(autolabel_predict))
+        .route("/autolabel/session/{session_id}", delete(autolabel_delete_session))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    info!(addr = %bind_addr, "EdgeTAM Rust server listening");
-    axum::serve(listener, app).await?;
+    info!(addr = %bind_addr, ttl_secs = session_ttl.as_secs(), "EdgeTAM Rust server listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
 }

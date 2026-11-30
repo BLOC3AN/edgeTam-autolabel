@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::time::{Duration, Instant};
 
 use candle_core::Tensor;
 use image::DynamicImage;
@@ -72,6 +73,7 @@ pub struct ExemplarSignature {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutoLabelMatch {
+    pub object_id: usize,
     pub detection: Detection,
     pub s_fpn: f32,
     pub s_reid: f32,
@@ -335,13 +337,25 @@ impl OneShotAutoLabeler {
         dyn_img: &DynamicImage,
         exemplar_box_px: BoundingBox,
     ) -> Result<Detection> {
-        let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
         let model = engine
             .model
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
         let fpn_feats = model.encode_image(&input_t)?;
+        self.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, exemplar_box_px)
+    }
+
+    /// Enroll 1 exemplar using pre-encoded `fpn_feats` (avoids re-running RepViT+FPN for multi-object enroll).
+    pub fn enroll_with_feats(
+        &mut self,
+        model: &crate::model::EdgeTamModel,
+        osnet: &OsNetInt8,
+        dyn_img: &DynamicImage,
+        fpn_feats: &[Tensor],
+        exemplar_box_px: BoundingBox,
+    ) -> Result<Detection> {
+        let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let img_sz = model.hparams.img_size as f32;
 
         let box_model = BoundingBox {
@@ -418,10 +432,28 @@ impl OneShotAutoLabeler {
     /// - Layer 1: Wide-threshold dynamic-peak + watershed proposals.
     /// - Layer 2: Tight-box PVS refinement (largest component + centroid) + strict ref OSNet/FPN verification.
     pub fn predict_image(
-        &mut self,
+        &self,
         engine: &EdgeTamEngine,
         osnet: &OsNetInt8,
         dyn_img: &DynamicImage,
+    ) -> Result<Vec<AutoLabelMatch>> {
+        let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
+        let model = engine
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
+        let fpn_feats = model.encode_image(&input_t)?;
+        self.predict_with_feats(model, osnet, dyn_img, &fpn_feats, 0)
+    }
+
+    /// Predict matching objects for `object_id` using pre-encoded `fpn_feats` (shared across objects).
+    pub fn predict_with_feats(
+        &self,
+        model: &crate::model::EdgeTamModel,
+        osnet: &OsNetInt8,
+        dyn_img: &DynamicImage,
+        fpn_feats: &[Tensor],
+        object_id: usize,
     ) -> Result<Vec<AutoLabelMatch>> {
         if self.gallery.is_empty() {
             return Err(EdgeTamError::InvalidState(
@@ -431,12 +463,6 @@ impl OneShotAutoLabeler {
 
         let ref_sig = &self.gallery[0];
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
-        let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
-        let model = engine
-            .model
-            .as_ref()
-            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
-        let fpn_feats = model.encode_image(&input_t)?;
         let img_sz = model.hparams.img_size as f32;
 
         let (nr, d, h, w) = Self::normalized_fpn_grid(&fpn_feats[2])?;
@@ -681,6 +707,7 @@ impl OneShotAutoLabeler {
                 && s_final >= self.params.l2_accept_threshold
             {
                 verified.push(AutoLabelMatch {
+                    object_id,
                     detection: det,
                     s_fpn,
                     s_reid,
@@ -713,5 +740,168 @@ impl OneShotAutoLabeler {
             "2-layer autolabel predict complete"
         );
         Ok(kept)
+    }
+}
+
+/// Isolated per-session state holding multiple enrolled objects (`object_id -> OneShotAutoLabeler`).
+#[derive(Debug)]
+pub struct AutoLabelSession {
+    pub last_used: Instant,
+    pub labelers: HashMap<usize, OneShotAutoLabeler>,
+}
+
+impl AutoLabelSession {
+    pub fn new() -> Self {
+        Self {
+            last_used: Instant::now(),
+            labelers: HashMap::new(),
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.last_used = Instant::now();
+    }
+}
+
+/// Multi-session, multi-object manager with TTL expiration and shared image encoding.
+#[derive(Debug, Default)]
+pub struct AutoLabelSessionManager {
+    pub sessions: HashMap<String, AutoLabelSession>,
+}
+
+impl AutoLabelSessionManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: HashMap::new(),
+        }
+    }
+
+    /// Remove sessions idle longer than `ttl`. Returns number of evicted sessions.
+    pub fn cleanup_expired(&mut self, ttl: Duration) -> usize {
+        let now = Instant::now();
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|_, s| now.saturating_duration_since(s.last_used) <= ttl);
+        before - self.sessions.len()
+    }
+
+    pub fn remove_session(&mut self, session_id: &str) -> bool {
+        self.sessions.remove(session_id).is_some()
+    }
+
+    /// Enroll one or more `(object_id, bbox)` exemplars on the same image with a single RepViT+FPN encode.
+    pub fn enroll_batch(
+        &mut self,
+        session_id: &str,
+        engine: &EdgeTamEngine,
+        osnet: &OsNetInt8,
+        dyn_img: &DynamicImage,
+        exemplars: &[(usize, BoundingBox)],
+        params: Option<AutoLabelParams>,
+    ) -> Result<Vec<(usize, Detection)>> {
+        if exemplars.is_empty() {
+            return Err(EdgeTamError::InvalidState(
+                "at least one exemplar is required".into(),
+            ));
+        }
+
+        let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
+        let model = engine
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
+        let fpn_feats = model.encode_image(&input_t)?;
+
+        let session = self
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(AutoLabelSession::new);
+        session.touch();
+
+        let mut results = Vec::with_capacity(exemplars.len());
+        for &(obj_id, bbox) in exemplars {
+            let labeler = session
+                .labelers
+                .entry(obj_id)
+                .or_insert_with(|| OneShotAutoLabeler::new(params.clone().unwrap_or_default()));
+            if let Some(ref p) = params {
+                labeler.params = p.clone();
+            }
+            let mut det = labeler.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, bbox)?;
+            det.instance_id = Some(obj_id);
+            det.mask.instance_id = Some(obj_id);
+            results.push((obj_id, det));
+        }
+        Ok(results)
+    }
+
+    /// Predict all (or selected) `object_id`s in `session_id` with a SINGLE RepViT+FPN encode,
+    /// then resolve cross-object overlaps by keeping the higher `s_final`.
+    pub fn predict_session(
+        &mut self,
+        session_id: &str,
+        engine: &EdgeTamEngine,
+        osnet: &OsNetInt8,
+        dyn_img: &DynamicImage,
+        object_ids: Option<&[usize]>,
+    ) -> Result<Vec<AutoLabelMatch>> {
+        let session = self.sessions.get_mut(session_id).ok_or_else(|| {
+            EdgeTamError::InvalidState(format!("session '{session_id}' not found — enroll first"))
+        })?;
+        session.touch();
+
+        if session.labelers.is_empty() {
+            return Err(EdgeTamError::InvalidState(format!(
+                "session '{session_id}' has no enrolled objects"
+            )));
+        }
+
+        let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
+        let model = engine
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
+        let fpn_feats = model.encode_image(&input_t)?;
+
+        let target_ids: Vec<usize> = match object_ids {
+            Some(ids) if !ids.is_empty() => ids
+                .iter()
+                .copied()
+                .filter(|id| session.labelers.contains_key(id))
+                .collect(),
+            _ => {
+                let mut keys: Vec<usize> = session.labelers.keys().copied().collect();
+                keys.sort_unstable();
+                keys
+            }
+        };
+
+        let mut all_matches = Vec::new();
+        for obj_id in target_ids {
+            if let Some(labeler) = session.labelers.get(&obj_id) {
+                let mut items =
+                    labeler.predict_with_feats(model, osnet, dyn_img, &fpn_feats, obj_id)?;
+                for m in &mut items {
+                    m.detection.instance_id = Some(obj_id);
+                    m.detection.mask.instance_id = Some(obj_id);
+                }
+                all_matches.extend(items);
+            }
+        }
+
+        // Cross-object overlap resolution: if two different object_ids claim the same box (IoU > 0.5),
+        // keep the one with higher s_final.
+        all_matches.sort_by(|a, b| b.s_final.total_cmp(&a.s_final));
+        let mut resolved: Vec<AutoLabelMatch> = Vec::with_capacity(all_matches.len());
+        for m in all_matches {
+            let conflict = resolved.iter().any(|k| {
+                k.object_id != m.object_id
+                    && SimilarFinder::box_iou(&k.detection.bbox, &m.detection.bbox) > 0.50
+            });
+            if !conflict {
+                resolved.push(m);
+            }
+        }
+        Ok(resolved)
     }
 }

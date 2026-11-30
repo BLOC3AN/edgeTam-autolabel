@@ -14,6 +14,7 @@ pub struct EdgeTamConfig {
     pub rust_log: String,
     pub server_host: String,
     pub server_port: u16,
+    pub session_ttl_secs: u64,
 }
 
 impl EdgeTamConfig {
@@ -44,6 +45,10 @@ impl EdgeTamConfig {
             .unwrap_or_else(|_| "8080".to_string())
             .parse::<u16>()
             .map_err(|e| EdgeTamError::Config(format!("invalid SERVER_PORT: {e}")))?;
+        let session_ttl_secs = env::var("SESSION_TTL_SECS")
+            .unwrap_or_else(|_| "1800".to_string())
+            .parse::<u64>()
+            .map_err(|e| EdgeTamError::Config(format!("invalid SESSION_TTL_SECS: {e}")))?;
 
         info!(
             device = %device,
@@ -61,6 +66,7 @@ impl EdgeTamConfig {
             rust_log,
             server_host,
             server_port,
+            session_ttl_secs,
         })
     }
 }
