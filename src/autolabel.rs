@@ -674,7 +674,7 @@ impl OneShotAutoLabeler {
             compactness: 18.0,
             iterations: 6,
         };
-        let slic = match SlicSegmenter::segment(small_rgb.as_raw(), sw, sh, &slic_params) {
+        let slic = match SlicSegmenter::segment_rgb(small_rgb.as_raw(), sw, sh, &slic_params) {
             Ok(res) => res,
             Err(_) => return cands,
         };
