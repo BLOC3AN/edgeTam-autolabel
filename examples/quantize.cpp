@@ -1,6 +1,6 @@
-// sam3_quantize — Quantize SAM3 model weights from F32/F16 to Q4_0/Q4_1/Q8_0
+// edgetam_quantize — Quantize SAM3 model weights from F32/F16 to Q4_0/Q4_1/Q8_0
 //
-// Usage: sam3_quantize <input.ggml> <output.ggml> <type>
+// Usage: edgetam_quantize <input.ggml> <output.ggml> <type>
 //   types: q4_0, q4_1, q8_0
 
 #include "ggml.h"
@@ -17,7 +17,7 @@ static constexpr uint32_t SAM2_MAGIC   = 0x73616D32;  // "sam2"
 static constexpr int      SAM3_VERSION = 3;
 static constexpr int      SAM2_VERSION = 1;
 
-static bool sam3_quantize_model(const std::string & fname_inp,
+static bool edgetam_quantize_model(const std::string & fname_inp,
                                 const std::string & fname_out,
                                 ggml_type qtype) {
     auto finp = std::ifstream(fname_inp, std::ios::binary);
@@ -200,7 +200,7 @@ static bool sam3_quantize_model(const std::string & fname_inp,
         auto name_contains = [&](const char * sub) {
             return name.find(sub) != std::string::npos;
         };
-        // Match tensors registered as F32 in sam3_register_tensors (T2f/T3f/T4f).
+        // Match tensors registered as F32 in edgetam_register_tensors (T2f/T3f/T4f).
         // These are embeddings, lookup tables, positional encodings, and special tokens
         // that must NOT be quantized.  Be specific to avoid catching weight matrices
         // like bbox_embed, mask_embed, or boxRPB_embed which ARE quantizable.
@@ -362,7 +362,7 @@ int main(int argc, char ** argv) {
 
     const int64_t t_start = ggml_time_us();
 
-    if (!sam3_quantize_model(fname_inp, fname_out, qtype)) {
+    if (!edgetam_quantize_model(fname_inp, fname_out, qtype)) {
         fprintf(stderr, "%s: failed to quantize model\n", __func__);
         return 1;
     }

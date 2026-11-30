@@ -17,7 +17,7 @@
  *   --cpu               Force CPU backend
  */
 
-#include "sam3.h"
+#include "edgetam.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -59,25 +59,19 @@ int main(int argc, char** argv) {
     fprintf(stderr, "\n");
 
     // Load model
-    sam3_params params;
+    edgetam_params params;
     params.model_path = model_path;
     params.use_gpu    = use_gpu;
     params.n_threads  = n_threads;
 
-    auto model = sam3_load_model(params);
+    auto model = edgetam_load_model(params);
     if (!model) {
         fprintf(stderr, "ERROR: failed to load model\n");
         return 1;
     }
 
-    if (sam3_get_model_type(*model) != SAM3_MODEL_EDGETAM) {
-        fprintf(stderr, "ERROR: model is not EdgeTAM (model_type=%d)\n",
-                sam3_get_model_type(*model));
-        return 1;
-    }
-
     // Load image
-    auto image = sam3_load_image(image_path);
+    auto image = edgetam_load_image(image_path);
     if (image.data.empty()) {
         fprintf(stderr, "ERROR: failed to load image '%s'\n", image_path.c_str());
         return 1;
@@ -85,7 +79,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "Image: %dx%d (%d channels)\n\n", image.width, image.height, image.channels);
 
     // Profile
-    bool ok = sam3_profile_edgetam_encode(*model, image, n_threads, n_warmup, n_iter);
+    bool ok = edgetam_profile_encode(*model, image, n_threads, n_warmup, n_iter);
     if (!ok) {
         fprintf(stderr, "ERROR: profiling failed\n");
         return 1;

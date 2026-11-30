@@ -1,4 +1,4 @@
-// Shared GUI helpers for the sam3_image and sam3_video examples.
+// Shared GUI helpers for edgetam_label.
 #pragma once
 
 #include <SDL.h>

@@ -3,8 +3,8 @@ exec_prefix=${prefix}
 libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 
-Name: sam3
-Description: Segment Anything Model 3 inference library (bundles ggml)
+Name: edgetam
+Description: C++/ggml port of EdgeTAM (Segment Anything in Track Anything Model for Edge)
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lsam3 -lggml -lggml-cpu -lggml-base
+Libs: -L${libdir} -ledgetam
 Cflags: -I${includedir}
