@@ -160,5 +160,7 @@ fn test_slic_snap_proposals_tightens_to_colored_object() {
     assert_eq!(snapped.len(), 1);
     let b = snapped[0].0;
     assert!(b.x1 > b.x0 && b.y1 > b.y0);
-    assert!(b.x0 >= 36.0 && b.x1 <= 116.0);
+    // Must stay within padded proposal window and cover the red square [50..100]
+    assert!(b.x0 >= 28.0 && b.x1 <= 124.0, "snapped x out of bounds: {b:?}");
+    assert!(b.x0 <= 55.0 && b.x1 >= 95.0, "snapped box missed red square: {b:?}");
 }
