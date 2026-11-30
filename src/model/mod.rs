@@ -14,7 +14,10 @@ use tracing::info;
 
 use crate::error::{EdgeTamError, Result};
 use crate::model::fpn::FpnNeck;
+use crate::model::mask_decoder::{SamDecoderOutput, SamMaskDecoder};
+use crate::model::prompt_encoder::SamPromptEncoder;
 use crate::model::repvit::RepViTBackbone;
+use crate::types::PvsParams;
 
 /// EdgeTAM model hyperparameters matching `convert_edgetam_to_ggml.py`.
 #[derive(Debug, Clone)]
@@ -26,6 +29,12 @@ pub struct EdgeTamHyperParams {
     pub repvit_se_ratio_x100: usize,
     pub fpn_top_down_levels: Vec<usize>,
     pub scalp: usize,
+    pub sam_embed_dim: usize,
+    pub sam_dec_depth: usize,
+    pub sam_n_multimask: usize,
+    pub sam_iou_head_depth: usize,
+    pub sam_mlp_dim: usize,
+    pub pred_obj_scores: bool,
 }
 
 impl Default for EdgeTamHyperParams {
@@ -38,6 +47,12 @@ impl Default for EdgeTamHyperParams {
             repvit_se_ratio_x100: 25,
             fpn_top_down_levels: vec![2, 3],
             scalp: 1,
+            sam_embed_dim: 256,
+            sam_dec_depth: 2,
+            sam_n_multimask: 3,
+            sam_iou_head_depth: 3,
+            sam_mlp_dim: 2048,
+            pred_obj_scores: true,
         }
     }
 }
@@ -50,6 +65,8 @@ pub struct EdgeTamModel {
     pub hparams: EdgeTamHyperParams,
     pub repvit: RepViTBackbone,
     pub fpn: FpnNeck,
+    pub sam_pe: SamPromptEncoder,
+    pub sam_dec: SamMaskDecoder,
 }
 
 impl EdgeTamModel {
@@ -80,12 +97,16 @@ impl EdgeTamModel {
         let dtype = vb.dtype();
         let repvit = RepViTBackbone::load(vb.pp("repvit"), &hparams)?;
         let fpn = FpnNeck::load(vb.pp("fpn"), &hparams)?;
+        let sam_pe = SamPromptEncoder::load(vb.pp("sam_pe"), &hparams)?;
+        let sam_dec = SamMaskDecoder::load(vb.pp("sam_dec"), &hparams)?;
         Ok(Self {
             device,
             dtype,
             hparams,
             repvit,
             fpn,
+            sam_pe,
+            sam_dec,
         })
     }
 
@@ -93,5 +114,38 @@ impl EdgeTamModel {
     pub fn encode_image(&self, input: &Tensor) -> Result<Vec<Tensor>> {
         let stages = self.repvit.forward(input)?;
         self.fpn.forward(&stages)
+    }
+
+    /// Run Promptable Visual Segmentation (PVS) on encoded FPN features.
+    pub fn segment_pvs(&self, fpn_feats: &[Tensor], params: &PvsParams) -> Result<SamDecoderOutput> {
+        if fpn_feats.len() < 3 {
+            return Err(EdgeTamError::InvalidState(format!(
+                "expected at least 3 FPN feature levels, got {}",
+                fpn_feats.len()
+            )));
+        }
+        if params.pos_points.is_empty() && params.bbox.is_none() {
+            return Err(EdgeTamError::InvalidState(
+                "no prompts provided (need at least one positive point or bbox)".into(),
+            ));
+        }
+
+        let feat_s0 = &fpn_feats[0];
+        let feat_s1 = &fpn_feats[1];
+        let image_feats = &fpn_feats[2];
+        let (_, _, feat_h, feat_w) = image_feats.dims4()?;
+
+        let sparse_emb = self.sam_pe.encode_sparse(params, self.hparams.img_size)?;
+        let image_pe = self.sam_pe.dense_pe(feat_h, feat_w)?;
+        let dense_emb = self.sam_pe.no_mask_dense(feat_h, feat_w)?;
+
+        self.sam_dec.forward(
+            image_feats,
+            &image_pe,
+            &sparse_emb,
+            &dense_emb,
+            feat_s0,
+            feat_s1,
+        )
     }
 }

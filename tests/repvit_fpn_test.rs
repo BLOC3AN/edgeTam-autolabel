@@ -13,6 +13,7 @@ fn test_repvit_fpn_forward_shapes() {
         repvit_se_ratio_x100: 25,
         fpn_top_down_levels: vec![2, 3],
         scalp: 1,
+        ..Default::default()
     };
 
     let vb = VarBuilder::zeros(DType::F32, &device);
@@ -64,6 +65,7 @@ fn test_repvit_fpn_forward_cuda_gpu3() {
         repvit_se_ratio_x100: 25,
         fpn_top_down_levels: vec![2, 3],
         scalp: 1,
+        ..Default::default()
     };
 
     let vb = VarBuilder::zeros(DType::F32, &device);
