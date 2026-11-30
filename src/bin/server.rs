@@ -16,13 +16,14 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, FindSimilarParams, Point,
-    PvsParams, SlicParams, SlicSegmenter, VisualTrackParams,
+    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, FindSimilarParams, MaskCropper,
+    OsNetInt8, Point, PvsParams, SlicParams, SlicSegmenter, VisualTrackParams,
 };
 
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Mutex<EdgeTamEngine>>,
+    osnet: Arc<OsNetInt8>,
 }
 
 struct ApiError(StatusCode, String);
@@ -241,6 +242,82 @@ async fn find_similar(
     }))
 }
 
+
+#[derive(Deserialize)]
+struct ReidExtractRequest {
+    image_base64: String,
+    bbox: BoundingBox,
+    mask_png_base64: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReidExtractResponse {
+    embedding: Vec<f32>,
+    fg_ratio: f32,
+    latency_ms: f64,
+}
+
+async fn reid_extract(
+    State(state): State<AppState>,
+    Json(req): Json<ReidExtractRequest>,
+) -> Result<Json<ReidExtractResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = decode_image_b64(&req.image_base64)?;
+    let dyn_img = image::load_from_memory(&img_bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
+
+    let (mask_data, mask_w, mask_h) = if let Some(m_b64) = req.mask_png_base64 {
+        let m_bytes = decode_image_b64(&m_b64)?;
+        let m_img = image::load_from_memory(&m_bytes)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid mask png: {e}")))?
+            .to_luma8();
+        let (mw, mh) = (m_img.width(), m_img.height());
+        (m_img.into_raw(), mw, mh)
+    } else {
+        let mut eng = state.engine.lock().await;
+        eng.encode_image_bytes(&img_bytes)?;
+        let img_sz = eng.config.img_size as f32;
+        let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
+        let scaled_box = BoundingBox {
+            x0: req.bbox.x0 * img_sz / iw,
+            y0: req.bbox.y0 * img_sz / ih,
+            x1: req.bbox.x1 * img_sz / iw,
+            y1: req.bbox.y1 * img_sz / ih,
+        };
+        let pvs = PvsParams {
+            pos_points: Vec::new(),
+            neg_points: Vec::new(),
+            bbox: Some(scaled_box),
+            multimask: false,
+        };
+        let res = eng.segment_pvs(&pvs)?;
+        let det = res.detections.into_iter().next().ok_or_else(|| {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "no mask returned by EdgeTAM".into())
+        })?;
+        (det.mask.data, det.mask.width, det.mask.height)
+    };
+
+    let (crop_t, fg_ratio) = MaskCropper::extract_masked_crop(
+        &dyn_img,
+        &req.bbox,
+        &mask_data,
+        mask_w,
+        mask_h,
+        state.osnet.input_w,
+        state.osnet.input_h,
+        &state.osnet.device,
+    )?;
+    let emb = state.osnet.forward(&crop_t).map_err(edgetam::EdgeTamError::from)?;
+    let embedding = emb.squeeze(0).map_err(edgetam::EdgeTamError::from)?
+        .to_vec1::<f32>().map_err(edgetam::EdgeTamError::from)?;
+
+    Ok(Json(ReidExtractResponse {
+        embedding,
+        fg_ratio,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let eng = state.engine.lock().await;
     Json(HealthResponse {
@@ -353,8 +430,16 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let osnet_path = std::path::Path::new("./models/osnet_x0_25.safetensors");
+    let osnet = if osnet_path.exists() {
+        OsNetInt8::from_safetensors(osnet_path, &engine.device)?
+    } else {
+        tracing::warn!(path = %osnet_path.display(), "OSNet weights not found; initializing zeroed OsNetInt8");
+        OsNetInt8::from_var_builder(candle_nn::VarBuilder::zeros(candle_core::DType::F32, &engine.device))?
+    };
     let state = AppState {
         engine: Arc::new(Mutex::new(engine)),
+        osnet: Arc::new(osnet),
     };
 
     let app = Router::new()
@@ -365,6 +450,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/track/reset", post(track_reset))
         .route("/slic", post(slic_segment))
         .route("/find_similar", post(find_similar))
+        .route("/reid/extract", post(reid_extract))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 
