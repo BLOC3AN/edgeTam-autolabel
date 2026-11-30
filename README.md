@@ -23,7 +23,8 @@ No C/C++ build dependencies (`CMake`, `ggml`, submodules) and no Python/PyTorch 
   - **Multi-Session (`session_id` + TTL):** Each user/job has an isolated session in `AutoLabelSessionManager` with automatic TTL cleanup (`SESSION_TTL_SECS=1800` by default) and `DELETE /autolabel/session/{session_id}`.
   - **Multi-Object (`object_id`):** Enroll multiple objects in 1 image (`exemplars: [{ object_id, bbox }]`); **EdgeTAM + DINOv3 run once per image** and are shared across all objects, followed by cross-object overlap resolution (IoU > 0.50 keeps the highest `s_final`).
   - **Multi-Prototype Background Bank:** Extracts up to 8 diverse background centroids (`Farthest-Point Sampling + spherical K-Means`) from outside the exemplar mask while filtering out duplicate foreground copies (`cos > 0.72`).
-  - **Layer 1 (Contrastive Proposal):** Foreground-vs-background contrastive heatmap (`s_fg - s_bg`) + scale-adaptive dynamic peak detection + priority-flood watershed.
+  - **Adaptive SAHI & SLIC-Guided Boundary Snapping:** Automatically switches to `2×2` overlapping tiles (with exemplar-sized auto-overlap and border-aware Global NMS) when the exemplar is small (`< 5` feature cells), and refines Layer 1 proposals to pixel-accurate superpixel boundaries via Pure Rust SLIC (`src/slic.rs`).
+  - **Layer 1 (Contrastive Proposal):** Foreground-vs-background contrastive heatmap (`s_fg - s_bg`) + scale-adaptive dynamic peak detection + priority-flood watershed + SLIC boundary snapping (supports multi-instance up to 24 candidates/frame).
   - **Layer 2 (Verification & Refinement):** Largest-component mask cleanup + PVS pass-2 tight-box refinement (with centroid prompt) + discriminative `s_fg - s_bg` gate + strict ref verification (`s_fpn`, `s_bg`, `s_reid`, `s_scale`, relative margin & NMS).
 - **Extra Vision Utilities:**
   - Pure Rust **SLIC superpixels** (`src/slic.rs`, `POST /slic`)
