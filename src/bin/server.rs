@@ -221,6 +221,7 @@ struct AutoLabelMatchDto {
     object_id: usize,
     detection: DetectionDto,
     s_fpn: f32,
+    s_bg: f32,
     s_reid: f32,
     s_final: f32,
 }
@@ -563,6 +564,7 @@ async fn autolabel_predict(
             object_id: m.object_id,
             detection: to_dto(&m.detection)?,
             s_fpn: m.s_fpn,
+            s_bg: m.s_bg,
             s_reid: m.s_reid,
             s_final: m.s_final,
         });

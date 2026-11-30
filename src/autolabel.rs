@@ -15,6 +15,7 @@ use crate::similar::SimilarFinder;
 use crate::types::{BoundingBox, Detection, Mask, Point, PvsParams};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AutoLabelParams {
     // ── Layer 1: High-recall proposal thresholds ─────────────────────────
     pub peak_ratio: f32,
@@ -23,6 +24,12 @@ pub struct AutoLabelParams {
     pub l1_min_area_ratio: f32,
     pub l1_max_area_ratio: f32,
     pub l1_max_candidates: usize,
+
+    // ── Background contrast (Multi-Prototype Background Bank) ────────────
+    pub bg_num_prototypes: usize,
+    pub bg_fg_exclude_cosine: f32,
+    pub l1_min_fg_bg_margin: f32,
+    pub l2_min_fg_bg_margin: f32,
 
     // ── Layer 2: Strict ref verification & tight-box refinement ──────────
     pub l2_min_fpn_cosine: f32,
@@ -48,6 +55,12 @@ impl Default for AutoLabelParams {
             l1_max_area_ratio: 5.0,
             l1_max_candidates: 8,
 
+            // Multi-Prototype Background Bank & Contrastive Margin
+            bg_num_prototypes: 8,
+            bg_fg_exclude_cosine: 0.72,
+            l1_min_fg_bg_margin: 0.03,
+            l2_min_fg_bg_margin: 0.06,
+
             // Layer 2: strict verification against original ref exemplar
             l2_min_fpn_cosine: 0.55,
             l2_min_reid_cosine: 0.52,
@@ -66,6 +79,7 @@ impl Default for AutoLabelParams {
 #[derive(Debug, Clone)]
 pub struct ExemplarSignature {
     pub proto_fpn: Vec<f32>,
+    pub bg_protos: Vec<Vec<f32>>,
     pub proto_reid: Vec<f32>,
     pub area_norm: f32,
     pub w_norm: f32,
@@ -77,6 +91,7 @@ pub struct AutoLabelMatch {
     pub object_id: usize,
     pub detection: Detection,
     pub s_fpn: f32,
+    pub s_bg: f32,
     pub s_reid: f32,
     pub s_final: f32,
 }
@@ -214,6 +229,144 @@ impl OneShotAutoLabeler {
 
     fn cosine(a: &[f32], b: &[f32]) -> f32 {
         a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    }
+
+    /// Maximum cosine similarity between `vec` and any prototype in the background bank.
+    pub fn max_bg_cosine(vec: &[f32], bg_protos: &[Vec<f32>]) -> f32 {
+        if bg_protos.is_empty() {
+            return 0.0;
+        }
+        bg_protos
+            .iter()
+            .map(|bg| Self::cosine(vec, bg))
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// Extract a diverse Multi-Prototype Background Bank (`k` L2-normalized centroids) from all
+    /// dense feature grid cells outside the dilated exemplar region, filtering out cells that are
+    /// too similar to `proto_fg` (protects against same-class co-occurrence on the reference image).
+    pub fn extract_bg_prototypes(
+        nr: &[f32],
+        d: usize,
+        h: usize,
+        w: usize,
+        mask_data: &[u8],
+        mask_w: u32,
+        mask_h: u32,
+        fg_box_norm: &BoundingBox,
+        proto_fg: &[f32],
+        num_prototypes: usize,
+        fg_exclude_cosine: f32,
+    ) -> Vec<Vec<f32>> {
+        if num_prototypes == 0 || d == 0 || h == 0 || w == 0 {
+            return Vec::new();
+        }
+
+        // Pad exemplar bbox by 1 grid cell to avoid transition boundary pixels.
+        let gx0 = ((fg_box_norm.x0 * w as f32).floor() as isize - 1).clamp(0, w as isize);
+        let gy0 = ((fg_box_norm.y0 * h as f32).floor() as isize - 1).clamp(0, h as isize);
+        let gx1 = ((fg_box_norm.x1 * w as f32).ceil() as isize + 1).clamp(0, w as isize);
+        let gy1 = ((fg_box_norm.y1 * h as f32).ceil() as isize + 1).clamp(0, h as isize);
+
+        let mut bg_indices: Vec<usize> = Vec::with_capacity(w * h);
+        for gy in 0..h {
+            let my = (((gy as f32 + 0.5) / h as f32) * mask_h as f32)
+                .floor()
+                .clamp(0.0, (mask_h - 1) as f32) as usize;
+            for gx in 0..w {
+                let in_padded_box = (gx as isize) >= gx0
+                    && (gx as isize) < gx1
+                    && (gy as isize) >= gy0
+                    && (gy as isize) < gy1;
+                if in_padded_box {
+                    continue;
+                }
+                let mx = (((gx as f32 + 0.5) / w as f32) * mask_w as f32)
+                    .floor()
+                    .clamp(0.0, (mask_w - 1) as f32) as usize;
+                if mask_data[my * mask_w as usize + mx] > 0 {
+                    continue;
+                }
+                let idx = gy * w + gx;
+                let off = idx * d;
+                let cos_fg = Self::cosine(&nr[off..off + d], proto_fg);
+                if cos_fg > fg_exclude_cosine {
+                    continue;
+                }
+                bg_indices.push(idx);
+            }
+        }
+
+        // Edge case: exemplar fills almost the entire frame -> skip background bank.
+        if bg_indices.len() < 16 {
+            return Vec::new();
+        }
+
+        let k = num_prototypes.min(bg_indices.len());
+        // 1) Farthest-Point Sampling in cosine distance to seed diverse background materials.
+        let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let first_off = bg_indices[0] * d;
+        centroids.push(nr[first_off..first_off + d].to_vec());
+
+        let mut min_dist = vec![f32::INFINITY; bg_indices.len()];
+        for _ in 1..k {
+            let last = centroids.last().unwrap();
+            let mut farthest_i = 0usize;
+            let mut farthest_d = f32::NEG_INFINITY;
+            for (i, &cell_idx) in bg_indices.iter().enumerate() {
+                let off = cell_idx * d;
+                let dist = 1.0 - Self::cosine(&nr[off..off + d], last);
+                if dist < min_dist[i] {
+                    min_dist[i] = dist;
+                }
+                if min_dist[i] > farthest_d {
+                    farthest_d = min_dist[i];
+                    farthest_i = i;
+                }
+            }
+            let off = bg_indices[farthest_i] * d;
+            centroids.push(nr[off..off + d].to_vec());
+        }
+
+        // 2) 3 iterations of spherical K-Means refinement.
+        let mut sums = vec![vec![0.0f32; d]; k];
+        let mut counts = vec![0usize; k];
+        for _ in 0..3 {
+            for s in &mut sums {
+                s.fill(0.0);
+            }
+            counts.fill(0);
+
+            for &cell_idx in &bg_indices {
+                let off = cell_idx * d;
+                let cell = &nr[off..off + d];
+                let mut best_c = 0usize;
+                let mut best_sim = f32::NEG_INFINITY;
+                for (ci, cent) in centroids.iter().enumerate() {
+                    let sim = Self::cosine(cell, cent);
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_c = ci;
+                    }
+                }
+                for j in 0..d {
+                    sums[best_c][j] += cell[j];
+                }
+                counts[best_c] += 1;
+            }
+
+            for ci in 0..k {
+                if counts[ci] == 0 {
+                    continue;
+                }
+                let norm = sums[ci].iter().map(|&v| v * v).sum::<f32>().sqrt() + 1e-6;
+                for j in 0..d {
+                    centroids[ci][j] = sums[ci][j] / norm;
+                }
+            }
+        }
+
+        centroids
     }
 
     /// Keep only the largest foreground connected component in `mask` and return its tight bbox + centroid.
@@ -400,6 +553,19 @@ impl OneShotAutoLabeler {
             det.mask.height,
             Some(&norm_box),
         );
+        let bg_protos = Self::extract_bg_prototypes(
+            &nr,
+            d,
+            h,
+            w,
+            &det.mask.data,
+            det.mask.width,
+            det.mask.height,
+            &norm_box,
+            &proto_fpn,
+            self.params.bg_num_prototypes,
+            self.params.bg_fg_exclude_cosine,
+        );
 
         let (crop_t, _) = MaskCropper::extract_masked_crop(
             dyn_img,
@@ -417,9 +583,16 @@ impl OneShotAutoLabeler {
         let h_norm = (tight_px.y1 - tight_px.y0).max(1.0) / ih;
         let area_norm = w_norm * h_norm;
 
+        debug!(
+            bg_prototypes = bg_protos.len(),
+            area_norm,
+            "enrolled exemplar with background prototype bank"
+        );
+
         self.gallery.clear();
         self.gallery.push(ExemplarSignature {
             proto_fpn,
+            bg_protos,
             proto_reid,
             area_norm,
             w_norm,
@@ -471,16 +644,33 @@ impl OneShotAutoLabeler {
         let (nr, d, h, w) = Self::normalized_fpn_grid(dense_feat)?;
         let wh = w * h;
 
-        // ── LAYER 1: High-recall candidate discovery against original ref ──
+        // ── LAYER 1: Contrastive foreground-vs-background candidate discovery ──
+        let has_bg = !ref_sig.bg_protos.is_empty();
         let mut heat = vec![0.0f32; wh];
         let mut hmax = 0.0f32;
         for idx in 0..wh {
             let off = idx * d;
-            let c = Self::cosine(&nr[off..off + d], &ref_sig.proto_fpn);
-            heat[idx] = c;
-            if c > hmax {
-                hmax = c;
+            let cell = &nr[off..off + d];
+            let s_fg = Self::cosine(cell, &ref_sig.proto_fpn);
+            let val = if has_bg {
+                let s_bg = Self::max_bg_cosine(cell, &ref_sig.bg_protos);
+                let margin = s_fg - s_bg;
+                if margin < self.params.l1_min_fg_bg_margin {
+                    0.0
+                } else {
+                    s_fg * (0.5 + 0.5 * margin.clamp(0.0, 1.0))
+                }
+            } else {
+                s_fg
+            };
+            heat[idx] = val;
+            if val > hmax {
+                hmax = val;
             }
+        }
+        if hmax <= 0.0 {
+            debug!(object_id, "all cells suppressed by background contrast at Layer 1");
+            return Ok(Vec::new());
         }
 
         let rx = ((ref_sig.w_norm * w as f32 * 0.45).round() as isize).max(3);
@@ -581,7 +771,10 @@ impl OneShotAutoLabeler {
             let s = lsum.iter().map(|&v| v * v).sum::<f32>().sqrt() + 1e-6;
             let layer_vec: Vec<f32> = lsum.iter().map(|&v| v / s).collect();
             let cos_ref = Self::cosine(&layer_vec, &ref_sig.proto_fpn);
-            if cos_ref < self.params.l1_min_fpn_cosine {
+            let cos_bg = Self::max_bg_cosine(&layer_vec, &ref_sig.bg_protos);
+            if cos_ref < self.params.l1_min_fpn_cosine
+                || (has_bg && (cos_ref - cos_bg) < self.params.l1_min_fg_bg_margin)
+            {
                 continue;
             }
             l1_cands.push((
@@ -685,6 +878,17 @@ impl OneShotAutoLabeler {
                 Some(&norm_box),
             );
             let s_fpn = Self::cosine(&cand_fpn, &ref_sig.proto_fpn);
+            let s_bg = Self::max_bg_cosine(&cand_fpn, &ref_sig.bg_protos);
+            if has_bg && (s_fpn - s_bg) < self.params.l2_min_fg_bg_margin {
+                debug!(
+                    object_id,
+                    s_fpn,
+                    s_bg,
+                    margin = s_fpn - s_bg,
+                    "rejected candidate by L2 fg-bg contrast gate"
+                );
+                continue;
+            }
 
             let (crop_t, _) = MaskCropper::extract_masked_crop(
                 dyn_img,
@@ -713,6 +917,7 @@ impl OneShotAutoLabeler {
                     object_id,
                     detection: det,
                     s_fpn,
+                    s_bg,
                     s_reid,
                     s_final,
                 });

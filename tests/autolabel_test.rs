@@ -51,3 +51,52 @@ fn test_session_manager_ttl_cleanup() {
     assert_eq!(mgr.cleanup_expired(Duration::from_secs(60)), 0);
     assert_eq!(mgr.sessions.len(), 1);
 }
+
+#[test]
+fn test_bg_prototype_bank_separates_multimodal_bg_and_protects_duplicate_fg() {
+    // 8x8 grid with 4-dim orthogonal features:
+    // - dim 0: foreground object (at [0..2, 0..2] AND a duplicate unboxed copy at [6..8, 6..8])
+    // - dim 1: background material A (e.g., black plastic)
+    // - dim 2: background material B (e.g., aluminum rail)
+    let (d, h, w) = (4usize, 8usize, 8usize);
+    let mut nr = vec![0.0f32; h * w * d];
+    for gy in 0..h {
+        for gx in 0..w {
+            let off = (gy * w + gx) * d;
+            if (gx < 2 && gy < 2) || (gx >= 6 && gy >= 6) {
+                nr[off] = 1.0; // fg + duplicate fg outside box
+            } else if gx < 4 {
+                nr[off + 1] = 1.0; // bg material A
+            } else {
+                nr[off + 2] = 1.0; // bg material B
+            }
+        }
+    }
+
+    let mut mask = vec![0u8; 8 * 8];
+    for my in 0..2 {
+        for mx in 0..2 {
+            mask[my * 8 + mx] = 255;
+        }
+    }
+    let fg_box = BoundingBox {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 0.25,
+        y1: 0.25,
+    };
+    let proto_fg = vec![1.0, 0.0, 0.0, 0.0];
+
+    let bg_protos = OneShotAutoLabeler::extract_bg_prototypes(
+        &nr, d, h, w, &mask, 8, 8, &fg_box, &proto_fg, 4, 0.72,
+    );
+    assert!(!bg_protos.is_empty());
+
+    // Both background materials should have high s_bg (~1.0), while foreground should have low s_bg (~0.0)
+    let s_bg_mat_a = OneShotAutoLabeler::max_bg_cosine(&[0.0, 1.0, 0.0, 0.0], &bg_protos);
+    let s_bg_mat_b = OneShotAutoLabeler::max_bg_cosine(&[0.0, 0.0, 1.0, 0.0], &bg_protos);
+    let s_bg_fg = OneShotAutoLabeler::max_bg_cosine(&proto_fg, &bg_protos);
+    assert!(s_bg_mat_a > 0.95, "bg material A should be captured: {s_bg_mat_a}");
+    assert!(s_bg_mat_b > 0.95, "bg material B should be captured: {s_bg_mat_b}");
+    assert!(s_bg_fg < 0.05, "duplicate fg outside box must not leak into bg bank: {s_bg_fg}");
+}
