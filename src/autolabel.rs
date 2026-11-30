@@ -3,6 +3,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
 use candle_core::Tensor;
+use image::imageops::FilterType;
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
@@ -12,6 +13,7 @@ use crate::engine::EdgeTamEngine;
 use crate::error::{EdgeTamError, Result};
 use crate::osnet::{MaskCropper, OsNetInt8};
 use crate::similar::SimilarFinder;
+use crate::slic::{SlicParams, SlicSegmenter};
 use crate::types::{BoundingBox, Detection, Mask, Point, PvsParams};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +33,13 @@ pub struct AutoLabelParams {
     pub l1_min_fg_bg_margin: f32,
     pub l2_min_fg_bg_margin: f32,
 
+    // ── Adaptive SAHI & SLIC-Guided Boundary Snapping ────────────────────
+    pub sahi_auto: bool,
+    pub sahi_force: bool,
+    pub sahi_grid: usize,
+    pub slic_guided: bool,
+    pub slic_num_superpixels: usize,
+
     // ── Layer 2: Strict ref verification & tight-box refinement ──────────
     pub l2_min_fpn_cosine: f32,
     pub l2_min_reid_cosine: f32,
@@ -47,13 +56,13 @@ pub struct AutoLabelParams {
 impl Default for AutoLabelParams {
     fn default() -> Self {
         Self {
-            // Layer 1: wide open for high recall across all frames
+            // Layer 1: wide open for high recall across all frames (supports multi-instance)
             peak_ratio: 0.55,
             flood_ratio: 0.50,
             l1_min_fpn_cosine: 0.45,
             l1_min_area_ratio: 0.25,
             l1_max_area_ratio: 5.0,
-            l1_max_candidates: 8,
+            l1_max_candidates: 24,
 
             // Multi-Prototype Background Bank & Contrastive Margin
             bg_num_prototypes: 8,
@@ -61,11 +70,18 @@ impl Default for AutoLabelParams {
             l1_min_fg_bg_margin: 0.03,
             l2_min_fg_bg_margin: 0.06,
 
+            // Adaptive SAHI (triggers when exemplar < 5 cells) + SLIC boundary snapping
+            sahi_auto: true,
+            sahi_force: false,
+            sahi_grid: 2,
+            slic_guided: true,
+            slic_num_superpixels: 400,
+
             // Layer 2: strict verification against original ref exemplar
             l2_min_fpn_cosine: 0.55,
             l2_min_reid_cosine: 0.52,
             l2_accept_threshold: 0.65,
-            l2_relative_margin: 0.08,
+            l2_relative_margin: 0.18,
             min_iou_score: 0.45,
             min_obj_score: 0.35,
             nms_iou_threshold: 0.40,
@@ -84,6 +100,8 @@ pub struct ExemplarSignature {
     pub area_norm: f32,
     pub w_norm: f32,
     pub h_norm: f32,
+    pub ref_w_px: f32,
+    pub ref_h_px: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -579,13 +597,17 @@ impl OneShotAutoLabeler {
         )?;
         let proto_reid = osnet.forward(&crop_t)?.squeeze(0)?.to_vec1::<f32>()?;
 
-        let w_norm = (tight_px.x1 - tight_px.x0).max(1.0) / iw;
-        let h_norm = (tight_px.y1 - tight_px.y0).max(1.0) / ih;
+        let ref_w_px = (tight_px.x1 - tight_px.x0).max(1.0);
+        let ref_h_px = (tight_px.y1 - tight_px.y0).max(1.0);
+        let w_norm = ref_w_px / iw;
+        let h_norm = ref_h_px / ih;
         let area_norm = w_norm * h_norm;
 
         debug!(
             bg_prototypes = bg_protos.len(),
             area_norm,
+            ref_w_px,
+            ref_h_px,
             "enrolled exemplar with background prototype bank"
         );
 
@@ -597,6 +619,8 @@ impl OneShotAutoLabeler {
             area_norm,
             w_norm,
             h_norm,
+            ref_w_px,
+            ref_h_px,
         });
 
         info!(iou = det.iou_score, w_norm, h_norm, "enrolled ref exemplar signature");
@@ -621,6 +645,151 @@ impl OneShotAutoLabeler {
         self.predict_with_feats(model, osnet, dyn_img, &fpn_feats, &fpn_feats[2], 0)
     }
 
+    /// SLIC-Guided Boundary Snapping: runs fast LabXY SLIC on a downscaled view (max side 320px),
+    /// projects the contrastive DINOv3 heatmap onto superpixels, and snaps each L1 proposal bbox
+    /// tightly to high-scoring superpixel boundaries (eliminates 16x16 patch jaggedness & separates
+    /// densely packed small objects).
+    pub fn slic_snap_proposals(
+        dyn_img: &DynamicImage,
+        heat: &[f32],
+        grid_w: usize,
+        grid_h: usize,
+        cands: Vec<(BoundingBox, f32)>,
+        num_superpixels: usize,
+    ) -> Vec<(BoundingBox, f32)> {
+        if cands.is_empty() || num_superpixels == 0 || grid_w == 0 || grid_h == 0 {
+            return cands;
+        }
+        let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
+        let max_side = 320.0f32;
+        let scale = (max_side / iw.max(ih)).min(1.0);
+        let sw = ((iw * scale).round() as u32).max(16);
+        let sh = ((ih * scale).round() as u32).max(16);
+
+        let small_rgb = dyn_img
+            .resize_exact(sw, sh, FilterType::Triangle)
+            .to_rgb8();
+        let slic_params = SlicParams {
+            num_superpixels,
+            compactness: 18.0,
+            iterations: 6,
+        };
+        let slic = match SlicSegmenter::segment(small_rgb.as_raw(), sw, sh, &slic_params) {
+            Ok(res) => res,
+            Err(_) => return cands,
+        };
+
+        let n_sp = slic.num_superpixels.max(1);
+        let mut sp_heat_sum = vec![0.0f32; n_sp];
+        let mut sp_count = vec![0u32; n_sp];
+        let mut sp_min_x = vec![sw; n_sp];
+        let mut sp_min_y = vec![sh; n_sp];
+        let mut sp_max_x = vec![0u32; n_sp];
+        let mut sp_max_y = vec![0u32; n_sp];
+
+        for sy in 0..sh {
+            let gy = (((sy as f32 + 0.5) / sh as f32) * grid_h as f32)
+                .floor()
+                .clamp(0.0, (grid_h - 1) as f32) as usize;
+            for sx in 0..sw {
+                let lbl = slic.labels[(sy * sw + sx) as usize];
+                if lbl < 0 || (lbl as usize) >= n_sp {
+                    continue;
+                }
+                let gx = (((sx as f32 + 0.5) / sw as f32) * grid_w as f32)
+                    .floor()
+                    .clamp(0.0, (grid_w - 1) as f32) as usize;
+                let id = lbl as usize;
+                sp_heat_sum[id] += heat[gy * grid_w + gx];
+                sp_count[id] += 1;
+                sp_min_x[id] = sp_min_x[id].min(sx);
+                sp_min_y[id] = sp_min_y[id].min(sy);
+                sp_max_x[id] = sp_max_x[id].max(sx);
+                sp_max_y[id] = sp_max_y[id].max(sy);
+            }
+        }
+
+        let sp_mean: Vec<f32> = (0..n_sp)
+            .map(|i| {
+                if sp_count[i] > 0 {
+                    sp_heat_sum[i] / sp_count[i] as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        let sx_to_px = iw / sw as f32;
+        let sy_to_px = ih / sh as f32;
+
+        cands
+            .into_iter()
+            .map(|(cand_box, l1_cos)| {
+                let cx0 = (cand_box.x0 / sx_to_px).floor().clamp(0.0, (sw - 1) as f32) as u32;
+                let cy0 = (cand_box.y0 / sy_to_px).floor().clamp(0.0, (sh - 1) as f32) as u32;
+                let cx1 = (cand_box.x1 / sx_to_px).ceil().clamp(1.0, sw as f32) as u32;
+                let cy1 = (cand_box.y1 / sy_to_px).ceil().clamp(1.0, sh as f32) as u32;
+
+                // Collect unique superpixels intersecting cand_box and find local max score
+                let mut touched = Vec::new();
+                let mut local_max = 0.0f32;
+                for id in 0..n_sp {
+                    if sp_count[id] == 0 {
+                        continue;
+                    }
+                    if sp_max_x[id] < cx0
+                        || sp_min_x[id] >= cx1
+                        || sp_max_y[id] < cy0
+                        || sp_min_y[id] >= cy1
+                    {
+                        continue;
+                    }
+                    if sp_mean[id] > local_max {
+                        local_max = sp_mean[id];
+                    }
+                    touched.push(id);
+                }
+
+                if local_max <= 0.0 || touched.is_empty() {
+                    return (cand_box, l1_cos);
+                }
+
+                let thr = 0.40 * local_max;
+                let (mut bx0, mut by0, mut bx1, mut by1) = (sw, sh, 0u32, 0u32);
+                let mut kept_any = false;
+                for id in touched {
+                    if sp_mean[id] >= thr {
+                        bx0 = bx0.min(sp_min_x[id]);
+                        by0 = by0.min(sp_min_y[id]);
+                        bx1 = bx1.max(sp_max_x[id] + 1);
+                        by1 = by1.max(sp_max_y[id] + 1);
+                        kept_any = true;
+                    }
+                }
+                if !kept_any || bx1 <= bx0 || by1 <= by0 {
+                    return (cand_box, l1_cos);
+                }
+
+                let snapped = BoundingBox {
+                    x0: (bx0 as f32 * sx_to_px).clamp(0.0, iw),
+                    y0: (by0 as f32 * sy_to_px).clamp(0.0, ih),
+                    x1: (bx1 as f32 * sx_to_px).clamp(0.0, iw),
+                    y1: (by1 as f32 * sy_to_px).clamp(0.0, ih),
+                };
+                let orig_area = ((cand_box.x1 - cand_box.x0).max(1.0))
+                    * ((cand_box.y1 - cand_box.y0).max(1.0));
+                let snap_area = ((snapped.x1 - snapped.x0).max(0.0))
+                    * ((snapped.y1 - snapped.y0).max(0.0));
+                // Accept snapped box only if it doesn't collapse or explode wildly
+                if snap_area >= 0.35 * orig_area && snap_area <= 2.2 * orig_area {
+                    (snapped, l1_cos)
+                } else {
+                    (cand_box, l1_cos)
+                }
+            })
+            .collect()
+    }
+
     /// Predict matching objects for `object_id` using pre-encoded `fpn_feats` and `dense_feat` (DINOv3 or FPN).
     pub fn predict_with_feats(
         &self,
@@ -631,6 +800,29 @@ impl OneShotAutoLabeler {
         dense_feat: &Tensor,
         object_id: usize,
     ) -> Result<Vec<AutoLabelMatch>> {
+        self.predict_with_feats_scaled(
+            model,
+            osnet,
+            dyn_img,
+            fpn_feats,
+            dense_feat,
+            object_id,
+            (1.0, 1.0),
+        )
+    }
+
+    /// Predict matching objects on either a full frame (`scale_to_tile = (1.0, 1.0)`) or a SAHI tile
+    /// (`scale_to_tile = (full_w / tile_w, full_h / tile_h)` so exemplar size priors scale accurately).
+    pub fn predict_with_feats_scaled(
+        &self,
+        model: &crate::model::EdgeTamModel,
+        osnet: &OsNetInt8,
+        dyn_img: &DynamicImage,
+        fpn_feats: &[Tensor],
+        dense_feat: &Tensor,
+        object_id: usize,
+        scale_to_tile: (f32, f32),
+    ) -> Result<Vec<AutoLabelMatch>> {
         if self.gallery.is_empty() {
             return Err(EdgeTamError::InvalidState(
                 "autolabel gallery is empty — call /autolabel/enroll first".into(),
@@ -640,6 +832,9 @@ impl OneShotAutoLabeler {
         let ref_sig = &self.gallery[0];
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let img_sz = model.hparams.img_size as f32;
+        let eff_w_norm = (ref_sig.w_norm * scale_to_tile.0).min(1.0);
+        let eff_h_norm = (ref_sig.h_norm * scale_to_tile.1).min(1.0);
+        let eff_area_norm = (ref_sig.area_norm * scale_to_tile.0 * scale_to_tile.1).min(1.0);
 
         let (nr, d, h, w) = Self::normalized_fpn_grid(dense_feat)?;
         let wh = w * h;
@@ -673,8 +868,8 @@ impl OneShotAutoLabeler {
             return Ok(Vec::new());
         }
 
-        let rx = ((ref_sig.w_norm * w as f32 * 0.45).round() as isize).max(2);
-        let ry = ((ref_sig.h_norm * h as f32 * 0.45).round() as isize).max(2);
+        let rx = ((eff_w_norm * w as f32 * 0.45).round() as isize).max(2);
+        let ry = ((eff_h_norm * h as f32 * 0.45).round() as isize).max(2);
         let mut peaks = Vec::new();
         let peak_thr = self.params.peak_ratio * hmax;
         for y in 0..h {
@@ -744,10 +939,10 @@ impl OneShotAutoLabeler {
             }
         }
 
-        let expected_cells = ref_sig.area_norm * (w * h) as f32;
+        let expected_cells = eff_area_norm * (w * h) as f32;
         let min_l1_cells = (expected_cells * 0.15).round().clamp(1.0, 4.0) as usize;
-        let min_prop_w = ref_sig.w_norm * iw * 0.85;
-        let min_prop_h = ref_sig.h_norm * ih * 0.85;
+        let min_prop_w = eff_w_norm * iw * 0.85;
+        let min_prop_h = eff_h_norm * ih * 0.85;
 
         let mut l1_cands: Vec<(BoundingBox, f32)> = Vec::new();
         let mut lsum = vec![0.0f32; d];
@@ -803,6 +998,18 @@ impl OneShotAutoLabeler {
 
         l1_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
         l1_cands.truncate(self.params.l1_max_candidates);
+
+        // SLIC-Guided Boundary Snapping: refine L1 proposals to pixel-accurate superpixel edges.
+        if self.params.slic_guided && !l1_cands.is_empty() {
+            l1_cands = Self::slic_snap_proposals(
+                dyn_img,
+                &heat,
+                w,
+                h,
+                l1_cands,
+                self.params.slic_num_superpixels,
+            );
+        }
 
         // ── LAYER 2: Tight-box PVS refinement + strict ref OSNet/FPN verification ──
         let mut verified: Vec<AutoLabelMatch> = Vec::new();
@@ -867,9 +1074,9 @@ impl OneShotAutoLabeler {
             let det_area_norm = ((tight_px.x1 - tight_px.x0).max(0.0)
                 * (tight_px.y1 - tight_px.y0).max(0.0))
                 / (iw * ih);
-            if ref_sig.area_norm > 0.0
-                && (det_area_norm > self.params.l1_max_area_ratio * ref_sig.area_norm
-                    || det_area_norm < self.params.l1_min_area_ratio * ref_sig.area_norm)
+            if eff_area_norm > 0.0
+                && (det_area_norm > self.params.l1_max_area_ratio * eff_area_norm
+                    || det_area_norm < self.params.l1_min_area_ratio * eff_area_norm)
             {
                 continue;
             }
@@ -916,7 +1123,7 @@ impl OneShotAutoLabeler {
             let cand_reid = osnet.forward(&crop_t)?.squeeze(0)?.to_vec1::<f32>()?;
             let s_reid = Self::cosine(&cand_reid, &ref_sig.proto_reid);
 
-            let scale_ratio = (det_area_norm / ref_sig.area_norm.max(1e-6)).max(1e-6);
+            let scale_ratio = (det_area_norm / eff_area_norm.max(1e-6)).max(1e-6);
             let s_scale = (-scale_ratio.ln().abs()).exp();
             let s_final = self.params.w_fpn * s_fpn
                 + self.params.w_reid * s_reid
@@ -1063,8 +1270,119 @@ impl AutoLabelSessionManager {
         Ok(results)
     }
 
-    /// Predict all (or selected) `object_id`s in `session_id` with a SINGLE EdgeTAM + DINOv3 encode,
-    /// then resolve cross-object overlaps by keeping the higher `s_final`.
+    /// Compute overlapping SAHI tile rectangles `(x0, y0, width, height)` covering `(img_w, img_h)`.
+    /// Overlap is automatically sized to at least `min_overlap_x / min_overlap_y` (capped to 45% of tile)
+    /// so every object of that size appears intact inside at least one tile.
+    pub fn compute_sahi_tiles(
+        img_w: u32,
+        img_h: u32,
+        grid: usize,
+        min_overlap_x: f32,
+        min_overlap_y: f32,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        let g = grid.max(2) as u32;
+        if img_w < 64 || img_h < 64 {
+            return vec![(0, 0, img_w, img_h)];
+        }
+
+        let calc_axis = |len: u32, min_ov: f32| -> Vec<(u32, u32)> {
+            let base = (len as f32 / g as f32).ceil();
+            let ov = min_ov.clamp(base * 0.20, base * 0.45);
+            let tile_len = ((len as f32 + ov * (g - 1) as f32) / g as f32)
+                .ceil()
+                .min(len as f32) as u32;
+            let step = if g > 1 {
+                ((len - tile_len) as f32 / (g - 1) as f32).round() as u32
+            } else {
+                0
+            };
+            let mut spans = Vec::with_capacity(g as usize);
+            for i in 0..g {
+                let start = if i + 1 == g {
+                    len.saturating_sub(tile_len)
+                } else {
+                    (i * step).min(len.saturating_sub(tile_len))
+                };
+                spans.push((start, tile_len));
+            }
+            spans
+        };
+
+        let xs = calc_axis(img_w, min_overlap_x);
+        let ys = calc_axis(img_h, min_overlap_y);
+        let mut tiles = Vec::with_capacity((g * g) as usize);
+        for &(y0, th) in &ys {
+            for &(x0, tw) in &xs {
+                tiles.push((x0, y0, tw, th));
+            }
+        }
+        tiles
+    }
+
+    /// Remap a tile-local `AutoLabelMatch` into full-image mask grid coordinates (`full_mw x full_mh`).
+    fn remap_tile_match(
+        mut m: AutoLabelMatch,
+        tile: (u32, u32, u32, u32),
+        full_w: u32,
+        full_h: u32,
+        full_mw: u32,
+        full_mh: u32,
+    ) -> AutoLabelMatch {
+        let (tx0, ty0, tw, th) = tile;
+        let (fw, fh) = (full_w as f32, full_h as f32);
+        let (fmw, fmh) = (full_mw as f32, full_mh as f32);
+        let (tmw, tmh) = (m.detection.mask.width as f32, m.detection.mask.height as f32);
+
+        // Map bbox from tile mask coords -> full image pixel coords -> full mask coords
+        let px0 = tx0 as f32 + m.detection.bbox.x0 * tw as f32 / tmw;
+        let py0 = ty0 as f32 + m.detection.bbox.y0 * th as f32 / tmh;
+        let px1 = tx0 as f32 + m.detection.bbox.x1 * tw as f32 / tmw;
+        let py1 = ty0 as f32 + m.detection.bbox.y1 * th as f32 / tmh;
+
+        let new_bbox = BoundingBox {
+            x0: (px0 * fmw / fw).clamp(0.0, fmw),
+            y0: (py0 * fmh / fh).clamp(0.0, fmh),
+            x1: (px1 * fmw / fw).clamp(0.0, fmw),
+            y1: (py1 * fmh / fh).clamp(0.0, fmh),
+        };
+
+        // Paste tile binary mask into full-image binary mask buffer
+        let mut full_mask = vec![0u8; (full_mw * full_mh) as usize];
+        let mx0 = (tx0 as f32 * fmw / fw).floor().clamp(0.0, fmw) as u32;
+        let my0 = (ty0 as f32 * fmh / fh).floor().clamp(0.0, fmh) as u32;
+        let mx1 = ((tx0 + tw) as f32 * fmw / fw).ceil().clamp(0.0, fmw) as u32;
+        let my1 = ((ty0 + th) as f32 * fmh / fh).ceil().clamp(0.0, fmh) as u32;
+
+        for fy in my0..my1 {
+            let py = ((fy as f32 + 0.5) * fh / fmh) - ty0 as f32;
+            let ty = (py * tmh / th as f32).floor();
+            if ty < 0.0 || ty >= tmh {
+                continue;
+            }
+            let ty_u = ty as usize;
+            for fx in mx0..mx1 {
+                let px = ((fx as f32 + 0.5) * fw / fmw) - tx0 as f32;
+                let tx = (px * tmw / tw as f32).floor();
+                if tx < 0.0 || tx >= tmw {
+                    continue;
+                }
+                let src_idx = ty_u * m.detection.mask.width as usize + tx as usize;
+                if m.detection.mask.data[src_idx] > 0 {
+                    full_mask[(fy * full_mw + fx) as usize] = 255;
+                }
+            }
+        }
+
+        m.detection.bbox = new_bbox;
+        m.detection.mask.width = full_mw;
+        m.detection.mask.height = full_mh;
+        m.detection.mask.data = full_mask;
+        m
+    }
+
+    /// Predict all (or selected) `object_id`s in `session_id` with a SINGLE EdgeTAM + DINOv3 encode
+    /// (or Adaptive SAHI tiles when small exemplars are detected), then resolve overlaps by keeping
+    /// the higher `s_final`.
     pub fn predict_session(
         &mut self,
         session_id: &str,
@@ -1085,17 +1403,10 @@ impl AutoLabelSessionManager {
             )));
         }
 
-        let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
         let model = engine
             .model
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
-        let fpn_feats = model.encode_image(&input_t)?;
-        let dino_grid = match dinov3 {
-            Some(d) => Some(d.forward_patch_map(&input_t)?),
-            None => None,
-        };
-        let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
 
         let target_ids: Vec<usize> = match object_ids {
             Some(ids) if !ids.is_empty() => ids
@@ -1110,33 +1421,147 @@ impl AutoLabelSessionManager {
             }
         };
 
-        let mut all_matches = Vec::new();
-        for obj_id in target_ids {
-            if let Some(labeler) = session.labelers.get(&obj_id) {
-                let mut items = labeler.predict_with_feats(
-                    model,
-                    osnet,
-                    dyn_img,
-                    &fpn_feats,
-                    dense_feat,
-                    obj_id,
-                )?;
-                for m in &mut items {
-                    m.detection.instance_id = Some(obj_id);
-                    m.detection.mask.instance_id = Some(obj_id);
+        // Check if Adaptive SAHI should activate (forced or any exemplar < 5 feature cells wide/tall)
+        let feat_grid = (model.hparams.img_size / 16).max(1) as f32;
+        let mut use_sahi = false;
+        let mut sahi_grid = 2usize;
+        let mut max_ref_w_px = 0.0f32;
+        let mut max_ref_h_px = 0.0f32;
+        for &obj_id in &target_ids {
+            if let Some(lbl) = session.labelers.get(&obj_id) {
+                if let Some(sig) = lbl.gallery.first() {
+                    let cells_w = sig.w_norm * feat_grid;
+                    let cells_h = sig.h_norm * feat_grid;
+                    if lbl.params.sahi_force
+                        || (lbl.params.sahi_auto && (cells_w < 5.0 || cells_h < 5.0))
+                    {
+                        use_sahi = true;
+                        sahi_grid = sahi_grid.max(lbl.params.sahi_grid);
+                    }
+                    max_ref_w_px = max_ref_w_px.max(sig.ref_w_px);
+                    max_ref_h_px = max_ref_h_px.max(sig.ref_h_px);
                 }
-                all_matches.extend(items);
             }
         }
 
-        // Cross-object overlap resolution: if two different object_ids claim the same box (IoU > 0.5),
-        // keep the one with higher s_final.
+        let mut all_matches = Vec::new();
+        if !use_sahi {
+            let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
+            let fpn_feats = model.encode_image(&input_t)?;
+            let dino_grid = match dinov3 {
+                Some(d) => Some(d.forward_patch_map(&input_t)?),
+                None => None,
+            };
+            let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
+
+            for obj_id in &target_ids {
+                if let Some(labeler) = session.labelers.get(obj_id) {
+                    let mut items = labeler.predict_with_feats(
+                        model,
+                        osnet,
+                        dyn_img,
+                        &fpn_feats,
+                        dense_feat,
+                        *obj_id,
+                    )?;
+                    for m in &mut items {
+                        m.detection.instance_id = Some(*obj_id);
+                        m.detection.mask.instance_id = Some(*obj_id);
+                    }
+                    all_matches.extend(items);
+                }
+            }
+        } else {
+            let (full_w, full_h) = (dyn_img.width(), dyn_img.height());
+            let tiles = Self::compute_sahi_tiles(
+                full_w,
+                full_h,
+                sahi_grid,
+                max_ref_w_px * 1.35,
+                max_ref_h_px * 1.35,
+            );
+            let full_mask_dim = (model.hparams.img_size / 4).max(64) as u32;
+            info!(
+                tiles = tiles.len(),
+                sahi_grid,
+                full_w,
+                full_h,
+                "running Adaptive SAHI + SLIC-Guided AutoLabel"
+            );
+
+            for tile in tiles {
+                let (tx0, ty0, tw, th) = tile;
+                let tile_img = dyn_img.crop_imm(tx0, ty0, tw, th);
+                let (input_t, _) = engine.preprocess_dynamic_image(tile_img.clone())?;
+                let fpn_feats = model.encode_image(&input_t)?;
+                let dino_grid = match dinov3 {
+                    Some(d) => Some(d.forward_patch_map(&input_t)?),
+                    None => None,
+                };
+                let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
+                let scale_to_tile = (full_w as f32 / tw as f32, full_h as f32 / th as f32);
+
+                for &obj_id in &target_ids {
+                    if let Some(labeler) = session.labelers.get(&obj_id) {
+                        let items = labeler.predict_with_feats_scaled(
+                            model,
+                            osnet,
+                            &tile_img,
+                            &fpn_feats,
+                            dense_feat,
+                            obj_id,
+                            scale_to_tile,
+                        )?;
+                        let ref_sig = labeler.gallery.first();
+                        for mut m in items {
+                            // Border-aware penalty: slightly demote boxes clipped on an internal tile edge
+                            // so intact detections from the overlapping neighbor tile win Global NMS.
+                            let tmw = m.detection.mask.width as f32;
+                            let tmh = m.detection.mask.height as f32;
+                            let eps = 2.0;
+                            let touch_internal_edge = (tx0 > 0 && m.detection.bbox.x0 <= eps)
+                                || (tx0 + tw < full_w && m.detection.bbox.x1 >= tmw - eps)
+                                || (ty0 > 0 && m.detection.bbox.y0 <= eps)
+                                || (ty0 + th < full_h && m.detection.bbox.y1 >= tmh - eps);
+                            if touch_internal_edge {
+                                if let Some(sig) = ref_sig {
+                                    let bw_px =
+                                        (m.detection.bbox.x1 - m.detection.bbox.x0) * tw as f32 / tmw;
+                                    let bh_px =
+                                        (m.detection.bbox.y1 - m.detection.bbox.y0) * th as f32 / tmh;
+                                    if bw_px < sig.ref_w_px * 0.75 || bh_px < sig.ref_h_px * 0.75 {
+                                        m.s_final *= 0.88;
+                                    }
+                                }
+                            }
+                            let mut remapped = Self::remap_tile_match(
+                                m,
+                                tile,
+                                full_w,
+                                full_h,
+                                full_mask_dim,
+                                full_mask_dim,
+                            );
+                            remapped.detection.instance_id = Some(obj_id);
+                            remapped.detection.mask.instance_id = Some(obj_id);
+                            all_matches.push(remapped);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Global NMS (same object_id IoU > 0.40) + Cross-object overlap resolution (IoU > 0.50)
         all_matches.sort_by(|a, b| b.s_final.total_cmp(&a.s_final));
         let mut resolved: Vec<AutoLabelMatch> = Vec::with_capacity(all_matches.len());
         for m in all_matches {
             let conflict = resolved.iter().any(|k| {
-                k.object_id != m.object_id
-                    && SimilarFinder::box_iou(&k.detection.bbox, &m.detection.bbox) > 0.50
+                let iou = SimilarFinder::box_iou(&k.detection.bbox, &m.detection.bbox);
+                if k.object_id == m.object_id {
+                    iou > 0.40
+                } else {
+                    iou > 0.50
+                }
             });
             if !conflict {
                 resolved.push(m);

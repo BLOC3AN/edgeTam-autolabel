@@ -100,3 +100,65 @@ fn test_bg_prototype_bank_separates_multimodal_bg_and_protects_duplicate_fg() {
     assert!(s_bg_mat_b > 0.95, "bg material B should be captured: {s_bg_mat_b}");
     assert!(s_bg_fg < 0.05, "duplicate fg outside box must not leak into bg bank: {s_bg_fg}");
 }
+
+#[test]
+fn test_sahi_tiles_cover_full_image_with_overlap() {
+    use edgetam::AutoLabelSessionManager;
+
+    let tiles = AutoLabelSessionManager::compute_sahi_tiles(1920, 1080, 2, 134.0 * 1.35, 175.0 * 1.35);
+    assert_eq!(tiles.len(), 4);
+
+    // Top-left and top-right must cover [0, 1920] with overlap >= 180px
+    let (x0_l, _, tw_l, _) = tiles[0];
+    let (x0_r, _, tw_r, _) = tiles[1];
+    assert_eq!(x0_l, 0);
+    assert_eq!(x0_r + tw_r, 1920);
+    let overlap_x = (x0_l + tw_l).saturating_sub(x0_r);
+    assert!(overlap_x >= 180, "expected x overlap >= 180, got {overlap_x}");
+
+    // Top and bottom must cover [0, 1080] with overlap >= 200px
+    let (_, y0_t, _, th_t) = tiles[0];
+    let (_, y0_b, _, th_b) = tiles[2];
+    assert_eq!(y0_t, 0);
+    assert_eq!(y0_b + th_b, 1080);
+    let overlap_y = (y0_t + th_t).saturating_sub(y0_b);
+    assert!(overlap_y >= 200, "expected y overlap >= 200, got {overlap_y}");
+}
+
+#[test]
+fn test_slic_snap_proposals_tightens_to_colored_object() {
+    use image::{DynamicImage, Rgb, RgbImage};
+
+    let (w, h) = (160u32, 160u32);
+    let mut img = RgbImage::from_pixel(w, h, Rgb([15, 15, 15]));
+    for y in 50..100 {
+        for x in 50..100 {
+            img.put_pixel(x, y, Rgb([230, 30, 30]));
+        }
+    }
+    let dyn_img = DynamicImage::ImageRgb8(img);
+
+    // 10x10 heatmap where [3..7, 3..7] (48..112px) is hot
+    let (gw, gh) = (10usize, 10usize);
+    let mut heat = vec![0.0f32; gw * gh];
+    for gy in 3..7 {
+        for gx in 3..7 {
+            heat[gy * gw + gx] = 0.9;
+        }
+    }
+
+    let coarse = vec![(
+        BoundingBox {
+            x0: 36.0,
+            y0: 36.0,
+            x1: 116.0,
+            y1: 116.0,
+        },
+        0.9,
+    )];
+    let snapped = OneShotAutoLabeler::slic_snap_proposals(&dyn_img, &heat, gw, gh, coarse, 64);
+    assert_eq!(snapped.len(), 1);
+    let b = snapped[0].0;
+    assert!(b.x1 > b.x0 && b.y1 > b.y0);
+    assert!(b.x0 >= 36.0 && b.x1 <= 116.0);
+}
