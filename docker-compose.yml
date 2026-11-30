@@ -1,0 +1,34 @@
+services:
+  edgetam-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CUDA_COMPUTE_CAP: ${CUDA_COMPUTE_CAP:-70}
+    image: edgetam-autolabel:cuda12.2
+    container_name: edgetam-server
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SERVER_HOST: "0.0.0.0"
+      SERVER_PORT: "${SERVER_PORT:-8091}"
+      EDGETAM_DEVICE: "cuda"
+      EDGETAM_GPU_INDEX: "0"
+      EDGETAM_IMG_SIZE: "${EDGETAM_IMG_SIZE:-1024}"
+      EDGETAM_MODEL_PATH: "/app/models/edgetam.safetensors"
+      OSNET_MODEL_PATH: "/app/models/osnet_x0_25.safetensors"
+      SESSION_TTL_SECS: "${SESSION_TTL_SECS:-1800}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    ports:
+      - "127.0.0.1:${SERVER_PORT:-8091}:8091"
+    volumes:
+      - ./models:/app/models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["3"]
+              capabilities: [gpu]

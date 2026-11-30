@@ -16,8 +16,9 @@ No C/C++ build dependencies (`CMake`, `ggml`, submodules) and no Python/PyTorch 
 - **OSNet x0.25 INT8 Re-ID (`src/osnet.rs`):**
   - `MaskCropper`: removes background using EdgeTAM masks (replaces background with ImageNet mean) before resizing to `128×256`
   - `QuantizedConv2d` symmetric INT8 weights (~126 KB backbone in memory) with F32 embedding head (512-dim L2-normalized)
-- **2-Layer One-Shot AutoLabel (`src/autolabel.rs`):**
-  - **Enroll:** 1 exemplar image + 1 bounding box → extracts mask-mapped FPN prototype (256-d) + mask-filtered OSNet INT8 signature (512-d)
+- **2-Layer Multi-Session & Multi-Object One-Shot AutoLabel (`src/autolabel.rs`):**
+  - **Multi-Session (`session_id` + TTL):** Each user/job has an isolated session in `AutoLabelSessionManager` with automatic TTL cleanup (`SESSION_TTL_SECS=1800` by default) and `DELETE /autolabel/session/{session_id}`.
+  - **Multi-Object (`object_id`):** Enroll multiple objects in 1 image (`exemplars: [{ object_id, bbox }]`); **RepViT + FPN runs once per image** and is shared across all objects, followed by cross-object overlap resolution (IoU > 0.50 keeps the highest `s_final`).
   - **Layer 1 (High-Recall Proposal):** Scale-adaptive dynamic peak detection + priority-flood watershed on `fpn_feats[2]`
   - **Layer 2 (Verification & Refinement):** Largest-component mask cleanup + PVS pass-2 tight-box refinement (with centroid prompt) + strict ref verification (`s_fpn`, `s_reid`, `s_scale`, relative margin & NMS)
 - **Extra Vision Utilities:**
@@ -58,6 +59,7 @@ Key variables:
 - `EDGETAM_MODEL_PATH=./models/edgetam.safetensors`
 - `SERVER_HOST=127.0.0.1`
 - `SERVER_PORT=8091`
+- `SESSION_TTL_SECS=1800`
 
 Place weights in `./models/`:
 - `./models/edgetam.safetensors`
@@ -77,9 +79,16 @@ CUDA_VISIBLE_DEVICES=3 cargo build --release --features cuda --bin edgetam-serve
 
 ### 3. Run Inference Server
 
+**Bare-metal (systemd / direct binary):**
 ```bash
 CUDA_VISIBLE_DEVICES=3 ./target/release/edgetam-server
 ```
+
+**Docker Compose (CUDA 12.2, pinned to GPU 3):**
+```bash
+docker compose up -d --build
+```
+> Note: `Dockerfile` defaults to `CUDA_COMPUTE_CAP=70` (Tesla V100). For other GPUs, set `CUDA_COMPUTE_CAP` in `.env` (e.g. `80` for A100, `86` for RTX 3090, `89` for RTX 4090) and adjust `device_ids` in `docker-compose.yml`.
 
 If running on a remote headless server, forward the port to your local machine:
 
@@ -91,7 +100,7 @@ ssh -N -L 8091:127.0.0.1:8091 <remote-host>
 
 ## HTTP API Endpoints
 
-- `GET /health` — Server status, active device, `model_loaded`, `img_size`
+- `GET /health` — Server status, active device, `model_loaded`, `img_size`, `active_sessions`
 - `POST /segment` — Single-frame PVS segmentation (`image_base64`, `pos_points`, `neg_points`, `bbox`)
 - `POST /track/init` — Initialize visual tracker on frame 0
 - `POST /track/propagate` — Propagate tracked instances to the next frame
@@ -99,16 +108,17 @@ ssh -N -L 8091:127.0.0.1:8091 <remote-host>
 - `POST /slic` — SLIC superpixel segmentation (`boundary_png_base64`)
 - `POST /find_similar` — Zero-shot similar-object proposals on the current frame
 - `POST /reid/extract` — Mask-filtered crop + OSNet INT8 512-dim Re-ID embedding
-- `POST /autolabel/enroll` — Enroll 1 exemplar object (`image_base64`, `exemplar_box`, optional `params`)
-- `POST /autolabel/predict` — Run 2-layer One-Shot AutoLabel on any image (continuous or discrete)
+- `POST /autolabel/enroll` — Enroll 1 or many exemplar objects into a session (`session_id`, `image_base64`, `exemplars: [{ object_id, bbox }]`, or legacy `exemplar_box`, optional `params`)
+- `POST /autolabel/predict` — Predict all enrolled objects (or a subset via `object_ids`) in a `session_id` with single shared image encoding
+- `DELETE /autolabel/session/{session_id}` — Immediately release a session's memory
 
 ---
 
 ## Local Client Scripts (`examples/`)
 
-- **One-Shot Batch AutoLabel** (select 1 exemplar box, auto-label entire dataset to YOLO `.txt` with live preview):
+- **Multi-Object One-Shot Batch AutoLabel** (press `0`-`9` to pick `class_id`, drag 1 or more exemplar boxes, auto-label entire dataset to YOLO `.txt` with live preview):
   ```bash
-  python3 examples/batch_autolabel.py --images-dir ./data --out-dir ./labels_auto --class-id 0
+  python3 examples/batch_autolabel.py --images-dir ./data --out-dir ./labels_auto
   ```
 - **Interactive Sequence Tracker** (draw box, step/auto-propagate frames):
   ```bash

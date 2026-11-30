@@ -1,0 +1,10 @@
+target/
+models/
+data/
+labels*/
+examples/
+.git/
+.env
+*.log
+*.png
+*.jpg
