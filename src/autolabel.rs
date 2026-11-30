@@ -67,8 +67,8 @@ impl Default for AutoLabelParams {
             // Multi-Prototype Background Bank & Contrastive Margin
             bg_num_prototypes: 8,
             bg_fg_exclude_cosine: 0.72,
-            l1_min_fg_bg_margin: 0.03,
-            l2_min_fg_bg_margin: 0.06,
+            l1_min_fg_bg_margin: 0.02,
+            l2_min_fg_bg_margin: 0.025,
 
             // Adaptive SAHI (triggers when exemplar < 5 cells) + SLIC boundary snapping
             sahi_auto: true,
@@ -1235,17 +1235,17 @@ impl AutoLabelSessionManager {
             ));
         }
 
-        let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
+        let (full_w, full_h) = (dyn_img.width(), dyn_img.height());
+        let (fw, fh) = (full_w as f32, full_h as f32);
         let model = engine
             .model
             .as_ref()
             .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
-        let fpn_feats = model.encode_image(&input_t)?;
-        let dino_grid = match dinov3 {
-            Some(d) => Some(d.forward_patch_map(&input_t)?),
-            None => None,
-        };
-        let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
+        let feat_grid = (model.hparams.img_size / 16).max(1) as f32;
+        let full_mask_dim = (model.hparams.img_size / 4).max(64) as u32;
+
+        // Lazy full-frame encode (only computed if at least one exemplar uses full-frame enroll)
+        let mut full_feats_cache: Option<(Vec<Tensor>, Option<Tensor>)> = None;
 
         let session = self
             .sessions
@@ -1262,8 +1262,110 @@ impl AutoLabelSessionManager {
             if let Some(ref p) = params {
                 labeler.params = p.clone();
             }
-            let mut det =
-                labeler.enroll_with_feats(model, osnet, dyn_img, &fpn_feats, dense_feat, bbox)?;
+
+            let bw = (bbox.x1 - bbox.x0).max(1.0);
+            let bh = (bbox.y1 - bbox.y0).max(1.0);
+            let cells_w = (bw / fw) * feat_grid;
+            let cells_h = (bh / fh) * feat_grid;
+            let use_sahi_enroll = labeler.params.sahi_force
+                || (labeler.params.sahi_auto && (cells_w < 5.0 || cells_h < 5.0));
+
+            let mut det = if use_sahi_enroll && full_w >= 64 && full_h >= 64 {
+                // Scale-Matched SAHI Enroll: crop a tile of the exact SAHI tile size centered on `bbox`
+                // so DINOv3 `proto_fg`, `bg_protos`, and EdgeTAM mask match the SAHI predict scale 1:1.
+                let sample_tiles = Self::compute_sahi_tiles(
+                    full_w,
+                    full_h,
+                    labeler.params.sahi_grid,
+                    bw * 1.35,
+                    bh * 1.35,
+                );
+                let (_, _, tw, th) = sample_tiles[0];
+                let cx = 0.5 * (bbox.x0 + bbox.x1);
+                let cy = 0.5 * (bbox.y0 + bbox.y1);
+                let tx0 = (cx - 0.5 * tw as f32)
+                    .round()
+                    .clamp(0.0, full_w.saturating_sub(tw) as f32) as u32;
+                let ty0 = (cy - 0.5 * th as f32)
+                    .round()
+                    .clamp(0.0, full_h.saturating_sub(th) as f32) as u32;
+
+                let tile_img = dyn_img.crop_imm(tx0, ty0, tw, th);
+                let local_box = BoundingBox {
+                    x0: (bbox.x0 - tx0 as f32).clamp(0.0, tw as f32),
+                    y0: (bbox.y0 - ty0 as f32).clamp(0.0, th as f32),
+                    x1: (bbox.x1 - tx0 as f32).clamp(0.0, tw as f32),
+                    y1: (bbox.y1 - ty0 as f32).clamp(0.0, th as f32),
+                };
+
+                let (tile_input, _) = engine.preprocess_dynamic_image(tile_img.clone())?;
+                let tile_fpn = model.encode_image(&tile_input)?;
+                let tile_dino = match dinov3 {
+                    Some(d) => Some(d.forward_patch_map(&tile_input)?),
+                    None => None,
+                };
+                let tile_dense = tile_dino.as_ref().unwrap_or(&tile_fpn[2]);
+
+                info!(
+                    object_id = obj_id,
+                    tile_w = tw,
+                    tile_h = th,
+                    cells_w,
+                    cells_h,
+                    "using Scale-Matched SAHI Enroll for small exemplar"
+                );
+                let tile_det = labeler.enroll_with_feats(
+                    model,
+                    osnet,
+                    &tile_img,
+                    &tile_fpn,
+                    tile_dense,
+                    local_box,
+                )?;
+
+                // Normalize stored geometry back to full-image proportions for Adaptive SAHI trigger & scaling
+                if let Some(sig) = labeler.gallery.first_mut() {
+                    sig.w_norm = sig.ref_w_px / fw;
+                    sig.h_norm = sig.ref_h_px / fh;
+                    sig.area_norm = sig.w_norm * sig.h_norm;
+                }
+
+                // Remap returned exemplar detection back to full-image mask coords
+                let dummy_match = AutoLabelMatch {
+                    object_id: obj_id,
+                    detection: tile_det,
+                    s_fpn: 1.0,
+                    s_bg: 0.0,
+                    s_reid: 1.0,
+                    s_final: 1.0,
+                };
+                Self::remap_tile_match(
+                    dummy_match,
+                    (tx0, ty0, tw, th),
+                    full_w,
+                    full_h,
+                    full_mask_dim,
+                    full_mask_dim,
+                )
+                .detection
+            } else {
+                let (fpn_feats, dino_grid) = match full_feats_cache.as_ref() {
+                    Some(cached) => cached,
+                    None => {
+                        let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
+                        let fpn = model.encode_image(&input_t)?;
+                        let dino = match dinov3 {
+                            Some(d) => Some(d.forward_patch_map(&input_t)?),
+                            None => None,
+                        };
+                        full_feats_cache = Some((fpn, dino));
+                        full_feats_cache.as_ref().unwrap()
+                    }
+                };
+                let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
+                labeler.enroll_with_feats(model, osnet, dyn_img, fpn_feats, dense_feat, bbox)?
+            };
+
             det.instance_id = Some(obj_id);
             det.mask.instance_id = Some(obj_id);
             results.push((obj_id, det));
