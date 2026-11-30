@@ -673,8 +673,8 @@ impl OneShotAutoLabeler {
             return Ok(Vec::new());
         }
 
-        let rx = ((ref_sig.w_norm * w as f32 * 0.45).round() as isize).max(3);
-        let ry = ((ref_sig.h_norm * h as f32 * 0.45).round() as isize).max(3);
+        let rx = ((ref_sig.w_norm * w as f32 * 0.45).round() as isize).max(2);
+        let ry = ((ref_sig.h_norm * h as f32 * 0.45).round() as isize).max(2);
         let mut peaks = Vec::new();
         let peak_thr = self.params.peak_ratio * hmax;
         for y in 0..h {
@@ -744,6 +744,11 @@ impl OneShotAutoLabeler {
             }
         }
 
+        let expected_cells = ref_sig.area_norm * (w * h) as f32;
+        let min_l1_cells = (expected_cells * 0.15).round().clamp(1.0, 4.0) as usize;
+        let min_prop_w = ref_sig.w_norm * iw * 0.85;
+        let min_prop_h = ref_sig.h_norm * ih * 0.85;
+
         let mut l1_cands: Vec<(BoundingBox, f32)> = Vec::new();
         let mut lsum = vec![0.0f32; d];
         for li in 0..peaks.len() {
@@ -765,7 +770,7 @@ impl OneShotAutoLabeler {
                     }
                 }
             }
-            if area < 4 {
+            if area < min_l1_cells {
                 continue;
             }
             let s = lsum.iter().map(|&v| v * v).sum::<f32>().sqrt() + 1e-6;
@@ -777,12 +782,20 @@ impl OneShotAutoLabeler {
             {
                 continue;
             }
+            let raw_x0 = x0 as f32 * iw / w as f32;
+            let raw_y0 = y0 as f32 * ih / h as f32;
+            let raw_x1 = (x1 + 1) as f32 * iw / w as f32;
+            let raw_y1 = (y1 + 1) as f32 * ih / h as f32;
+            let cx = 0.5 * (raw_x0 + raw_x1);
+            let cy = 0.5 * (raw_y0 + raw_y1);
+            let pw = (raw_x1 - raw_x0).max(min_prop_w);
+            let ph = (raw_y1 - raw_y0).max(min_prop_h);
             l1_cands.push((
                 BoundingBox {
-                    x0: x0 as f32 * iw / w as f32,
-                    y0: y0 as f32 * ih / h as f32,
-                    x1: (x1 + 1) as f32 * iw / w as f32,
-                    y1: (y1 + 1) as f32 * ih / h as f32,
+                    x0: (cx - 0.5 * pw).clamp(0.0, iw),
+                    y0: (cy - 0.5 * ph).clamp(0.0, ih),
+                    x1: (cx + 0.5 * pw).clamp(0.0, iw),
+                    y1: (cy + 0.5 * ph).clamp(0.0, ih),
                 },
                 cos_ref,
             ));
