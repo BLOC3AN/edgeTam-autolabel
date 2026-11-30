@@ -45,7 +45,7 @@ impl Default for AutoLabelParams {
             min_iou_score: 0.40,
             min_obj_score: 0.35,
             max_area_ratio: 4.5,
-            min_area_ratio: 0.15,
+            min_area_ratio: 0.45,
             w_fpn: 0.40,
             w_reid: 0.45,
             w_iou: 0.15,
@@ -58,6 +58,8 @@ pub struct ExemplarSignature {
     pub proto_fpn: Vec<f32>,
     pub proto_reid: Vec<f32>,
     pub area_norm: f32,
+    pub w_norm: f32,
+    pub h_norm: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -220,7 +222,7 @@ impl OneShotAutoLabeler {
 
         for m in 0..n_masks {
             let logits = dec_out.masks.narrow(1, m, 1)?.flatten_all()?.to_vec1::<f32>()?;
-            let mut bin_mask: Vec<u8> = logits.iter().map(|&v| if v > 0.0 { 255 } else { 0 }).collect();
+            let bin_mask: Vec<u8> = logits.iter().map(|&v| if v > 0.0 { 255 } else { 0 }).collect();
             let (mut min_x, mut min_y, mut max_x, mut max_y) = (mw, mh, 0usize, 0usize);
             let mut has_fg = false;
             for (p, &val) in bin_mask.iter().enumerate() {
@@ -339,15 +341,17 @@ impl OneShotAutoLabeler {
             .squeeze(0)?
             .to_vec1::<f32>()?;
 
-        let area_norm = ((exemplar_box_px.x1 - exemplar_box_px.x0).max(1.0)
-            * (exemplar_box_px.y1 - exemplar_box_px.y0).max(1.0))
-            / (iw * ih);
+        let w_norm = (exemplar_box_px.x1 - exemplar_box_px.x0).max(1.0) / iw;
+        let h_norm = (exemplar_box_px.y1 - exemplar_box_px.y0).max(1.0) / ih;
+        let area_norm = w_norm * h_norm;
 
         self.gallery.clear();
         self.gallery.push(ExemplarSignature {
             proto_fpn,
             proto_reid,
             area_norm,
+            w_norm,
+            h_norm,
         });
 
         info!(iou = det.iou_score, area_norm, "enrolled exemplar signature");
@@ -397,7 +401,9 @@ impl OneShotAutoLabeler {
             }
         }
 
-        // 2. 7x7 peak detection with deterministic tie-breaker
+        // 2. Scale-adaptive dynamic peak detection based on exemplar size on FPN grid
+        let rx = ((self.gallery[0].w_norm * w as f32 * 0.45).round() as isize).max(3);
+        let ry = ((self.gallery[0].h_norm * h as f32 * 0.45).round() as isize).max(3);
         let mut peaks = Vec::new();
         let peak_thr = self.params.peak_ratio * hmax;
         for y in 0..h {
@@ -408,12 +414,12 @@ impl OneShotAutoLabeler {
                     continue;
                 }
                 let mut is_max = true;
-                'nbr: for dy in -3isize..=3 {
+                'nbr: for dy in -ry..=ry {
                     let qy = y as isize + dy;
                     if qy < 0 || qy >= h as isize {
                         continue;
                     }
-                    for dx in -3isize..=3 {
+                    for dx in -rx..=rx {
                         let qx = x as isize + dx;
                         if qx < 0 || qx >= w as isize {
                             continue;
@@ -610,6 +616,8 @@ impl OneShotAutoLabeler {
                         proto_fpn: cand_fpn,
                         proto_reid: cand_reid,
                         area_norm: det_area_norm,
+                        w_norm: (det_px.x1 - det_px.x0).max(1.0) / iw,
+                        h_norm: (det_px.y1 - det_px.y0).max(1.0) / ih,
                     });
                 }
                 accepted.push(AutoLabelMatch {
