@@ -16,8 +16,8 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, Point, PvsParams, SlicParams,
-    SlicSegmenter, VisualTrackParams,
+    BoundingBox, Detection, EdgeTamConfig, EdgeTamEngine, FindSimilarParams, Point,
+    PvsParams, SlicParams, SlicSegmenter, VisualTrackParams,
 };
 
 #[derive(Clone)]
@@ -177,6 +177,70 @@ async fn slic_segment(Json(req): Json<SlicRequest>) -> Result<Json<SlicResponse>
     }))
 }
 
+
+#[derive(Deserialize)]
+struct FindSimilarRequest {
+    image_base64: Option<String>,
+    exemplar_box: BoundingBox,
+    #[serde(default = "default_cosine_thr")]
+    cosine_threshold: f32,
+    #[serde(default = "default_peak_ratio")]
+    peak_ratio: f32,
+}
+
+fn default_cosine_thr() -> f32 {
+    0.75
+}
+fn default_peak_ratio() -> f32 {
+    0.55
+}
+
+#[derive(Serialize)]
+struct SimilarProposalDto {
+    detection: DetectionDto,
+    cosine_score: f32,
+}
+
+#[derive(Serialize)]
+struct FindSimilarResponse {
+    proposals: Vec<SimilarProposalDto>,
+    latency_ms: f64,
+}
+
+async fn find_similar(
+    State(state): State<AppState>,
+    Json(req): Json<FindSimilarRequest>,
+) -> Result<Json<FindSimilarResponse>, ApiError> {
+    let t0 = Instant::now();
+    let img_bytes = match req.image_base64 {
+        Some(ref b64) => Some(decode_image_b64(b64)?),
+        None => None,
+    };
+
+    let mut params = FindSimilarParams::with_exemplar(req.exemplar_box);
+    params.cosine_threshold = req.cosine_threshold;
+    params.peak_ratio = req.peak_ratio;
+
+    let mut eng = state.engine.lock().await;
+    if let Some(bytes) = img_bytes {
+        eng.encode_image_bytes(&bytes)?;
+    }
+    let items = eng.find_similar(&params)?;
+
+    let mut proposals = Vec::with_capacity(items.len());
+    for (det, cosine_score) in items {
+        proposals.push(SimilarProposalDto {
+            detection: to_dto(&det)?,
+            cosine_score,
+        });
+    }
+
+    Ok(Json(FindSimilarResponse {
+        proposals,
+        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let eng = state.engine.lock().await;
     Json(HealthResponse {
@@ -300,6 +364,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/track/propagate", post(track_propagate))
         .route("/track/reset", post(track_reset))
         .route("/slic", post(slic_segment))
+        .route("/find_similar", post(find_similar))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 

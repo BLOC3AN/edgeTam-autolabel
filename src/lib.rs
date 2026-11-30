@@ -2,6 +2,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod model;
+pub mod similar;
 pub mod slic;
 pub mod tracker;
 pub mod types;
@@ -9,6 +10,7 @@ pub mod types;
 pub use config::EdgeTamConfig;
 pub use engine::EdgeTamEngine;
 pub use error::{EdgeTamError, Result};
+pub use similar::{FindSimilarParams, SimilarCandidate, SimilarFinder};
 pub use slic::{SlicParams, SlicResult, SlicSegmenter};
 pub use tracker::VisualTracker;
 pub use types::{

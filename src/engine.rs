@@ -7,6 +7,7 @@ use tracing::{debug, info};
 use crate::config::EdgeTamConfig;
 use crate::error::{EdgeTamError, Result};
 use crate::model::{EdgeTamHyperParams, EdgeTamModel};
+use crate::similar::{FindSimilarParams, SimilarFinder};
 use crate::tracker::{decoder_output_to_detection, VisualTracker};
 use crate::types::{Detection, PvsParams, SegmentationResult, VisualTrackParams};
 
@@ -148,6 +149,34 @@ impl EdgeTamEngine {
         Ok(SegmentationResult {
             detections: vec![det],
         })
+    }
+
+
+    /// Find objects similar to `params.exemplar_box` on the currently encoded image and snap via PVS.
+    pub fn find_similar(&self, params: &FindSimilarParams) -> Result<Vec<(Detection, f32)>> {
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("model not loaded".into()))?;
+        let fpn_feats = self
+            .cached_fpn_feats
+            .as_ref()
+            .ok_or_else(|| EdgeTamError::InvalidState("image not encoded".into()))?;
+
+        let cands = SimilarFinder::find_candidates(&fpn_feats[2], model.hparams.img_size, params)?;
+        let mut results = Vec::with_capacity(cands.len());
+        for cand in cands {
+            let pvs = PvsParams {
+                pos_points: Vec::new(),
+                neg_points: Vec::new(),
+                bbox: Some(cand.bbox),
+                multimask: false,
+            };
+            let dec_out = model.segment_pvs(fpn_feats, &pvs)?;
+            let (det, _) = decoder_output_to_detection(&dec_out, None, 16)?;
+            results.push((det, cand.cosine_score));
+        }
+        Ok(results)
     }
 
     /// Initialize or reset the visual tracker.
