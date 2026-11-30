@@ -10,7 +10,6 @@ use crate::engine::EdgeTamEngine;
 use crate::error::{EdgeTamError, Result};
 use crate::osnet::{MaskCropper, OsNetInt8};
 use crate::similar::SimilarFinder;
-use crate::tracker::decoder_output_to_detection;
 use crate::types::{BoundingBox, Detection, PvsParams};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +202,78 @@ impl OneShotAutoLabeler {
         a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
     }
 
+    /// Pick the decoder mask (among the 4 SAM mask heads) that best matches `target_box_px` in `[0..iw, 0..ih]`.
+    fn select_mask_for_box(
+        dec_out: &crate::model::mask_decoder::SamDecoderOutput,
+        target_box_px: &BoundingBox,
+        iw: f32,
+        ih: f32,
+        fill_hole_area: usize,
+    ) -> Result<Detection> {
+        let ious = dec_out.iou_pred.squeeze(0)?.to_vec1::<f32>()?;
+        let obj_logit = dec_out.obj_score.flatten_all()?.to_vec1::<f32>()?[0];
+        let obj_score = 1.0 / (1.0 + (-obj_logit).exp());
+        let (_, n_masks, mh, mw) = dec_out.masks.dims4()?;
+
+        let mut best_score = f32::NEG_INFINITY;
+        let mut best_det: Option<Detection> = None;
+
+        for m in 0..n_masks {
+            let logits = dec_out.masks.narrow(1, m, 1)?.flatten_all()?.to_vec1::<f32>()?;
+            let mut bin_mask: Vec<u8> = logits.iter().map(|&v| if v > 0.0 { 255 } else { 0 }).collect();
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (mw, mh, 0usize, 0usize);
+            let mut has_fg = false;
+            for (p, &val) in bin_mask.iter().enumerate() {
+                if val > 0 {
+                    let y = p / mw;
+                    let x = p % mw;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    has_fg = true;
+                }
+            }
+            let mask_bbox = if has_fg {
+                BoundingBox {
+                    x0: min_x as f32,
+                    y0: min_y as f32,
+                    x1: (max_x + 1) as f32,
+                    y1: (max_y + 1) as f32,
+                }
+            } else {
+                BoundingBox::default()
+            };
+            let px_bbox = BoundingBox {
+                x0: mask_bbox.x0 * iw / mw as f32,
+                y0: mask_bbox.y0 * ih / mh as f32,
+                x1: mask_bbox.x1 * iw / mw as f32,
+                y1: mask_bbox.y1 * ih / mh as f32,
+            };
+            let box_match = SimilarFinder::box_iou(&px_bbox, target_box_px);
+            let combined = 0.7 * box_match + 0.3 * ious[m];
+            if combined > best_score {
+                best_score = combined;
+                best_det = Some(Detection {
+                    bbox: mask_bbox,
+                    score: ious[m] * obj_score,
+                    iou_score: ious[m],
+                    instance_id: Some(0),
+                    mask: crate::types::Mask {
+                        width: mw as u32,
+                        height: mh as u32,
+                        iou_score: ious[m],
+                        obj_score,
+                        instance_id: Some(0),
+                        data: bin_mask,
+                    },
+                });
+            }
+        }
+        let _ = fill_hole_area;
+        best_det.ok_or_else(|| EdgeTamError::InvalidState("no masks in decoder output".into()))
+    }
+
     /// Enroll 1 exemplar object from `dyn_img` + `exemplar_box_px` (original image pixel coords).
     pub fn enroll(
         &mut self,
@@ -233,7 +304,7 @@ impl OneShotAutoLabeler {
             multimask: false,
         };
         let dec_out = model.segment_pvs(&fpn_feats, &pvs)?;
-        let (det, _) = decoder_output_to_detection(&dec_out, Some(0), 16)?;
+        let det = Self::select_mask_for_box(&dec_out, &exemplar_box_px, iw, ih, 16)?;
 
         let (nr, d, h, w) = Self::normalized_fpn_grid(&fpn_feats[2])?;
         let norm_box = BoundingBox {
@@ -458,7 +529,7 @@ impl OneShotAutoLabeler {
                 multimask: false,
             };
             let dec_out = model.segment_pvs(&fpn_feats, &pvs)?;
-            let (det, _) = decoder_output_to_detection(&dec_out, Some(0), 16)?;
+            let det = Self::select_mask_for_box(&dec_out, &cand, iw, ih, 16)?;
 
             if det.iou_score < self.params.min_iou_score
                 || det.mask.obj_score < self.params.min_obj_score
