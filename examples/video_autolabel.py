@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import logging
 import os
 import sys
@@ -273,12 +274,33 @@ class VideoAutoLabelRunner:
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         logging.info("Opened video %s (%dx%d @ %.2f fps, %d frames)", video_path.name, w, h, fps, total_frames)
 
-        selection = select_video_exemplars(cap, fps, total_frames, initial_class_id=self.args.class_id)
-        if selection is None:
-            cap.release()
-            logging.info("Cancelled by user.")
-            return 0
-        ref_idx, ref_frame, exemplars = selection
+        if self.args.exemplars_json is not None:
+            payload = json.loads(self.args.exemplars_json.read_text(encoding="utf-8"))
+            ref_idx = int(payload.get("ref_frame_idx", 0))
+            exemplars = payload["exemplars"]
+            cap.set(cv2.CAP_PROP_POS_FRAMES, ref_idx)
+            ok, ref_frame = cap.read()
+            if not ok or ref_frame is None:
+                cap.release()
+                logging.error("Cannot read ref frame %d from %s", ref_idx, video_path)
+                return 1
+            logging.info("Loaded %d exemplar(s) at frame %d from %s", len(exemplars), ref_idx, self.args.exemplars_json)
+        else:
+            selection = select_video_exemplars(cap, fps, total_frames, initial_class_id=self.args.class_id)
+            if selection is None:
+                cap.release()
+                logging.info("Cancelled by user.")
+                return 0
+            ref_idx, ref_frame, exemplars = selection
+            if self.args.save_exemplars is not None:
+                self.args.save_exemplars.parent.mkdir(parents=True, exist_ok=True)
+                self.args.save_exemplars.write_text(
+                    json.dumps({"ref_frame_idx": ref_idx, "exemplars": exemplars}, indent=2),
+                    encoding="utf-8",
+                )
+                cap.release()
+                logging.info("Saved %d exemplar(s) at frame %d -> %s", len(exemplars), ref_idx, self.args.save_exemplars)
+                return 0
 
         out_video_path: Optional[Path] = self.args.out_video
         if out_video_path is None:
@@ -453,6 +475,8 @@ def main() -> int:
     parser.add_argument("--jpeg-quality", type=int, default=85)
     parser.add_argument("--session-id", default=None)
     parser.add_argument("--keep-session", action="store_true")
+    parser.add_argument("--save-exemplars", type=Path, default=None, help="Select exemplars on GUI, save JSON, and exit")
+    parser.add_argument("--exemplars-json", type=Path, default=None, help="Load exemplars JSON for headless server run")
     parser.add_argument("--no-gui", action="store_true")
     parser.add_argument("--server-url", default=default_url)
     args = parser.parse_args()
