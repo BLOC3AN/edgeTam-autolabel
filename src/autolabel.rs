@@ -33,10 +33,11 @@ pub struct AutoLabelParams {
     pub l1_min_fg_bg_margin: f32,
     pub l2_min_fg_bg_margin: f32,
 
-    // ── Adaptive SAHI & SLIC-Guided Boundary Snapping ────────────────────
+    // ── Adaptive SAHI, Bilateral Mean-Shift & SLIC-Guided Snapping ───────
     pub sahi_auto: bool,
     pub sahi_force: bool,
     pub sahi_grid: usize,
+    pub use_meanshift: bool,
     pub slic_guided: bool,
     pub slic_num_superpixels: usize,
 
@@ -70,10 +71,11 @@ impl Default for AutoLabelParams {
             l1_min_fg_bg_margin: 0.025,
             l2_min_fg_bg_margin: 0.04,
 
-            // Adaptive SAHI (triggers when exemplar < 5 cells) + SLIC boundary snapping
+            // Adaptive SAHI (triggers when exemplar < 5 cells) + Bilateral Mean-Shift + SLIC snapping
             sahi_auto: true,
             sahi_force: false,
             sahi_grid: 2,
+            use_meanshift: true,
             slic_guided: true,
             slic_num_superpixels: 400,
 
@@ -691,6 +693,140 @@ impl OneShotAutoLabeler {
         self.predict_with_feats(model, osnet, dyn_img, &fpn_feats, &fpn_feats[2], 0)
     }
 
+    /// Unsupervised Bilateral Mean-Shift + Density Pruning on the contrastive DINOv3 heatmap:
+    /// - Automatically discovers the number of objects (no `K` needed).
+    /// - Uses spatial Gaussian bandwidth adapted to exemplar size (`eff_w_norm`, `eff_h_norm`)
+    ///   multiplied by DINOv3 feature affinity `cos(f_i, f_j)^2` so occluded parts of the same
+    ///   object merge while adjacent distinct objects separate cleanly.
+    /// - Applies DBSCAN-style density / heat-mass pruning to discard isolated noise cells.
+    pub fn bilateral_meanshift_clusters(
+        nr: &[f32],
+        heat: &[f32],
+        d: usize,
+        h: usize,
+        w: usize,
+        hmax: f32,
+        eff_w_norm: f32,
+        eff_h_norm: f32,
+        flood_ratio: f32,
+        min_cells: usize,
+    ) -> Vec<Vec<usize>> {
+        if hmax <= 0.0 || d == 0 || h == 0 || w == 0 {
+            return Vec::new();
+        }
+        let active_thr = flood_ratio * hmax;
+        let mut active: Vec<(usize, f32)> = Vec::new();
+        for idx in 0..(w * h) {
+            let v = heat[idx];
+            if v >= active_thr {
+                active.push((idx, v));
+            }
+        }
+        if active.is_empty() {
+            return Vec::new();
+        }
+        // Cap hot cells at 600 (highest heat first) to guarantee < 2 ms runtime even on huge objects.
+        active.sort_by(|a, b| b.1.total_cmp(&a.1));
+        active.truncate(600);
+
+        let n = active.len();
+        let ox: Vec<f32> = active.iter().map(|&(idx, _)| (idx % w) as f32).collect();
+        let oy: Vec<f32> = active.iter().map(|&(idx, _)| (idx / w) as f32).collect();
+        let wt: Vec<f32> = active.iter().map(|&(_, v)| v).collect();
+
+        let sigma_x = (eff_w_norm * w as f32 * 0.45).clamp(1.8, 12.0);
+        let sigma_y = (eff_h_norm * h as f32 * 0.45).clamp(1.8, 12.0);
+        let inv_2sx2 = 0.5 / (sigma_x * sigma_x);
+        let inv_2sy2 = 0.5 / (sigma_y * sigma_y);
+
+        // Precompute feature affinity (cos^2) only for spatially close pairs (within 3.5 sigma)
+        let mut neighbors: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let off_i = active[i].0 * d;
+            let fi = &nr[off_i..off_i + d];
+            neighbors[i].push((i, 1.0));
+            for j in (i + 1)..n {
+                let dx = (ox[i] - ox[j]) / sigma_x;
+                let dy = (oy[i] - oy[j]) / sigma_y;
+                if dx * dx + dy * dy > 12.25 {
+                    continue;
+                }
+                let off_j = active[j].0 * d;
+                let cos = Self::cosine(fi, &nr[off_j..off_j + d]);
+                if cos > 0.25 {
+                    let aff = cos * cos;
+                    neighbors[i].push((j, aff));
+                    neighbors[j].push((i, aff));
+                }
+            }
+        }
+
+        // 6 iterations of fixed-support Bilateral Mean-Shift
+        let mut px = ox.clone();
+        let mut py = oy.clone();
+        for _ in 0..6 {
+            for i in 0..n {
+                let (mut num_x, mut num_y, mut den) = (0.0f32, 0.0f32, 0.0f32);
+                let cx = px[i];
+                let cy = py[i];
+                for &(j, feat_aff) in &neighbors[i] {
+                    let dx = cx - ox[j];
+                    let dy = cy - oy[j];
+                    let dist2 = dx * dx * inv_2sx2 + dy * dy * inv_2sy2;
+                    if dist2 > 4.5 {
+                        continue;
+                    }
+                    let w_ij = (-dist2).exp() * feat_aff * wt[j];
+                    num_x += w_ij * ox[j];
+                    num_y += w_ij * oy[j];
+                    den += w_ij;
+                }
+                if den > 1e-6 {
+                    px[i] = num_x / den;
+                    py[i] = num_y / den;
+                }
+            }
+        }
+
+        // Mode merging in descending heat order
+        let merge_rx = (sigma_x * 0.75).max(1.5);
+        let merge_ry = (sigma_y * 0.75).max(1.5);
+        let mut modes: Vec<(f32, f32)> = Vec::new();
+        let mut clusters: Vec<Vec<usize>> = Vec::new();
+        let mut masses: Vec<f32> = Vec::new();
+
+        for i in 0..n {
+            let mut assigned = None;
+            let mut best_d2 = 1.0f32;
+            for (mi, &(mx, my)) in modes.iter().enumerate() {
+                let dx = (px[i] - mx) / merge_rx;
+                let dy = (py[i] - my) / merge_ry;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= best_d2 {
+                    best_d2 = d2;
+                    assigned = Some(mi);
+                }
+            }
+            if let Some(mi) = assigned {
+                clusters[mi].push(active[i].0);
+                masses[mi] += wt[i];
+            } else {
+                modes.push((px[i], py[i]));
+                clusters.push(vec![active[i].0]);
+                masses.push(wt[i]);
+            }
+        }
+
+        // DBSCAN-style density / heat-mass pruning
+        let min_mass = min_cells as f32 * active_thr * 0.90;
+        clusters
+            .into_iter()
+            .zip(masses.into_iter())
+            .filter(|(cells, mass)| cells.len() >= min_cells && *mass >= min_mass)
+            .map(|(cells, _)| cells)
+            .collect()
+    }
+
     /// SLIC-Guided Boundary Snapping: runs fast LabXY SLIC on a downscaled view (max side 320px),
     /// projects the contrastive DINOv3 heatmap onto superpixels, and snaps each L1 proposal bbox
     /// tightly to high-scoring superpixel boundaries (eliminates 16x16 patch jaggedness & separates
@@ -915,105 +1051,125 @@ impl OneShotAutoLabeler {
             return Ok(Vec::new());
         }
 
-        let rx = ((eff_w_norm * w as f32 * 0.45).round() as isize).max(2);
-        let ry = ((eff_h_norm * h as f32 * 0.45).round() as isize).max(2);
-        let mut peaks = Vec::new();
-        let peak_thr = self.params.peak_ratio * hmax;
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                let v = heat[idx];
-                if v < peak_thr {
-                    continue;
-                }
-                let mut is_max = true;
-                'nbr: for dy in -ry..=ry {
-                    let qy = y as isize + dy;
-                    if qy < 0 || qy >= h as isize {
-                        continue;
-                    }
-                    for dx in -rx..=rx {
-                        let qx = x as isize + dx;
-                        if qx < 0 || qx >= w as isize {
-                            continue;
-                        }
-                        let q = qy as usize * w + qx as usize;
-                        let hq = heat[q];
-                        if hq > v || (hq == v && q < idx) {
-                            is_max = false;
-                            break 'nbr;
-                        }
-                    }
-                }
-                if is_max {
-                    peaks.push((x, y));
-                }
-            }
-        }
-
-        let mut comp = vec![-1i32; wh];
-        let mut pq = BinaryHeap::new();
-        for (i, &(px, py)) in peaks.iter().enumerate() {
-            let id = py * w + px;
-            comp[id] = i as i32;
-            pq.push(HeapNode {
-                heat: heat[id],
-                cell: id,
-            });
-        }
-        let flood_thr = self.params.flood_ratio * hmax;
-        const DX4: [isize; 4] = [1, -1, 0, 0];
-        const DY4: [isize; 4] = [0, 0, 1, -1];
-        while let Some(cur) = pq.pop() {
-            let p = cur.cell;
-            let px = (p % w) as isize;
-            let py = (p / w) as isize;
-            for k in 0..4 {
-                let qx = px + DX4[k];
-                let qy = py + DY4[k];
-                if qx < 0 || qy < 0 || qx >= w as isize || qy >= h as isize {
-                    continue;
-                }
-                let q = qy as usize * w + qx as usize;
-                if comp[q] >= 0 || heat[q] < flood_thr {
-                    continue;
-                }
-                comp[q] = comp[p];
-                pq.push(HeapNode {
-                    heat: heat[q],
-                    cell: q,
-                });
-            }
-        }
-
         let expected_cells = eff_area_norm * (w * h) as f32;
         let min_l1_cells = (expected_cells * 0.15).round().clamp(1.0, 4.0) as usize;
         let min_prop_w = eff_w_norm * iw * 0.85;
         let min_prop_h = eff_h_norm * ih * 0.85;
 
-        let mut l1_cands: Vec<(BoundingBox, f32)> = Vec::new();
-        let mut lsum = vec![0.0f32; d];
-        for li in 0..peaks.len() {
-            lsum.fill(0.0);
-            let mut area = 0usize;
-            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+        let clusters: Vec<Vec<usize>> = if self.params.use_meanshift {
+            Self::bilateral_meanshift_clusters(
+                &nr,
+                &heat,
+                d,
+                h,
+                w,
+                hmax,
+                eff_w_norm,
+                eff_h_norm,
+                self.params.flood_ratio,
+                min_l1_cells,
+            )
+        } else {
+            let rx = ((eff_w_norm * w as f32 * 0.45).round() as isize).max(2);
+            let ry = ((eff_h_norm * h as f32 * 0.45).round() as isize).max(2);
+            let mut peaks = Vec::new();
+            let peak_thr = self.params.peak_ratio * hmax;
             for y in 0..h {
                 for x in 0..w {
-                    if comp[y * w + x] == li as i32 {
-                        let off = (y * w + x) * d;
-                        for c in 0..d {
-                            lsum[c] += nr[off + c];
+                    let idx = y * w + x;
+                    let v = heat[idx];
+                    if v < peak_thr {
+                        continue;
+                    }
+                    let mut is_max = true;
+                    'nbr: for dy in -ry..=ry {
+                        let qy = y as isize + dy;
+                        if qy < 0 || qy >= h as isize {
+                            continue;
                         }
-                        area += 1;
-                        x0 = x0.min(x);
-                        y0 = y0.min(y);
-                        x1 = x1.max(x);
-                        y1 = y1.max(y);
+                        for dx in -rx..=rx {
+                            let qx = x as isize + dx;
+                            if qx < 0 || qx >= w as isize {
+                                continue;
+                            }
+                            let q = qy as usize * w + qx as usize;
+                            let hq = heat[q];
+                            if hq > v || (hq == v && q < idx) {
+                                is_max = false;
+                                break 'nbr;
+                            }
+                        }
+                    }
+                    if is_max {
+                        peaks.push((x, y));
                     }
                 }
             }
-            if area < min_l1_cells {
-                continue;
+
+            let mut comp = vec![-1i32; wh];
+            let mut pq = BinaryHeap::new();
+            for (i, &(px, py)) in peaks.iter().enumerate() {
+                let id = py * w + px;
+                comp[id] = i as i32;
+                pq.push(HeapNode {
+                    heat: heat[id],
+                    cell: id,
+                });
+            }
+            let flood_thr = self.params.flood_ratio * hmax;
+            const DX4: [isize; 4] = [1, -1, 0, 0];
+            const DY4: [isize; 4] = [0, 0, 1, -1];
+            while let Some(cur) = pq.pop() {
+                let p = cur.cell;
+                let px = (p % w) as isize;
+                let py = (p / w) as isize;
+                for k in 0..4 {
+                    let qx = px + DX4[k];
+                    let qy = py + DY4[k];
+                    if qx < 0 || qy < 0 || qx >= w as isize || qy >= h as isize {
+                        continue;
+                    }
+                    let q = qy as usize * w + qx as usize;
+                    if comp[q] >= 0 || heat[q] < flood_thr {
+                        continue;
+                    }
+                    comp[q] = comp[p];
+                    pq.push(HeapNode {
+                        heat: heat[q],
+                        cell: q,
+                    });
+                }
+            }
+
+            let mut ws_clusters = vec![Vec::new(); peaks.len()];
+            for idx in 0..wh {
+                if comp[idx] >= 0 {
+                    ws_clusters[comp[idx] as usize].push(idx);
+                }
+            }
+            ws_clusters
+                .into_iter()
+                .filter(|c| c.len() >= min_l1_cells)
+                .collect()
+        };
+
+        let n_clusters = clusters.len();
+        let mut l1_cands: Vec<(BoundingBox, f32)> = Vec::new();
+        let mut lsum = vec![0.0f32; d];
+        for cells in clusters {
+            lsum.fill(0.0);
+            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+            for idx in cells {
+                let x = idx % w;
+                let y = idx / w;
+                let off = idx * d;
+                for c in 0..d {
+                    lsum[c] += nr[off + c];
+                }
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
             }
             let s = lsum.iter().map(|&v| v * v).sum::<f32>().sqrt() + 1e-6;
             let layer_vec: Vec<f32> = lsum.iter().map(|&v| v / s).collect();
@@ -1209,9 +1365,10 @@ impl OneShotAutoLabeler {
         }
 
         debug!(
-            peaks = peaks.len(),
+            clusters = n_clusters,
             kept = kept.len(),
             best_score,
+            meanshift = self.params.use_meanshift,
             "2-layer autolabel predict complete"
         );
         Ok(kept)

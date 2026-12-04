@@ -164,3 +164,40 @@ fn test_slic_snap_proposals_tightens_to_colored_object() {
     assert!(b.x0 >= 28.0 && b.x1 <= 124.0, "snapped x out of bounds: {b:?}");
     assert!(b.x0 <= 55.0 && b.x1 >= 95.0, "snapped box missed red square: {b:?}");
 }
+
+#[test]
+fn test_bilateral_meanshift_merges_occluded_separates_distinct_and_prunes_noise() {
+    // 20x20 feature grid (d = 4):
+    // - Object 1 (occluded across x=4): two halves [2..4, 2..5] and [5..7, 2..5] sharing feature dim 0
+    // - Object 2: separate object at [14..17, 14..17] with feature dim 1
+    // - Isolated single-cell noise at (18, 2) with heat=0.6
+    let (d, h, w) = (4usize, 20usize, 20usize);
+    let mut nr = vec![0.0f32; h * w * d];
+    let mut heat = vec![0.0f32; h * w];
+
+    for y in 2..5 {
+        for x in [2usize, 3, 5, 6] {
+            let idx = y * w + x;
+            nr[idx * d] = 1.0;
+            heat[idx] = 0.9;
+        }
+    }
+    for y in 14..17 {
+        for x in 14..17 {
+            let idx = y * w + x;
+            nr[idx * d + 1] = 1.0;
+            heat[idx] = 0.85;
+        }
+    }
+    // Single-cell isolated noise
+    let noise_idx = 2 * w + 18;
+    nr[noise_idx * d] = 1.0;
+    heat[noise_idx] = 0.6;
+
+    let clusters = OneShotAutoLabeler::bilateral_meanshift_clusters(
+        &nr, &heat, d, h, w, 0.9, 0.25, 0.20, 0.50, 3,
+    );
+    assert_eq!(clusters.len(), 2, "expected 2 clusters (occluded obj merged + obj 2, noise pruned), got {}", clusters.len());
+    let total_cells: usize = clusters.iter().map(|c| c.len()).sum();
+    assert_eq!(total_cells, 12 + 9, "expected all 12 cells of obj1 + 9 cells of obj2");
+}
