@@ -16,10 +16,10 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    AutoLabelParams, AutoLabelParamsOverride, AutoLabelPreset, AutoLabelSessionManager,
-    BoundingBox, Detection, DinoV3VitS16, EdgeTamConfig, EdgeTamEngine, EnrollExemplar,
-    FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams, SlicParams, SlicSegmenter,
-    VisualTrackParams,
+    validate_embed_batch_len, validate_embed_input_size, AutoLabelParams, AutoLabelParamsOverride,
+    AutoLabelPreset, AutoLabelSessionManager, BoundingBox, Detection, DinoV3PoolMode, DinoV3VitS16,
+    EdgeTamConfig, EdgeTamEngine, EnrollExemplar, FindSimilarParams, MaskCropper, OsNetInt8, Point,
+    PvsParams, SlicParams, SlicSegmenter, VisualTrackParams,
 };
 
 #[derive(Clone)]
@@ -187,6 +187,26 @@ struct ReidExtractRequest {
 struct ReidExtractResponse {
     embedding: Vec<f32>,
     fg_ratio: f32,
+    latency_ms: f64,
+}
+
+fn default_dinov3_embed_size() -> usize {
+    224
+}
+
+#[derive(Deserialize)]
+struct DinoV3EmbedRequest {
+    images_base64: Vec<String>,
+    #[serde(default = "default_dinov3_embed_size")]
+    input_size: usize,
+    #[serde(default)]
+    pool: DinoV3PoolMode,
+}
+
+#[derive(Serialize)]
+struct DinoV3EmbedResponse {
+    embeddings: Vec<Vec<f32>>,
+    dim: usize,
     latency_ms: f64,
 }
 
@@ -676,6 +696,54 @@ async fn autolabel_delete_session(
     Json(serde_json::json!({ "session_id": session_id, "removed": removed }))
 }
 
+async fn dinov3_embed(
+    State(state): State<AppState>,
+    Json(req): Json<DinoV3EmbedRequest>,
+) -> Result<Json<DinoV3EmbedResponse>, ApiError> {
+    let t0 = Instant::now();
+    let dinov3 = state.dinov3.as_ref().ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DINOv3 model is not loaded on this server".into(),
+        )
+    })?;
+
+    validate_embed_batch_len(req.images_base64.len())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let input_size = validate_embed_input_size(req.input_size)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let mut embeddings = Vec::with_capacity(req.images_base64.len());
+    for (idx, b64) in req.images_base64.iter().enumerate() {
+        let img_bytes = decode_image_b64(b64)?;
+        let dyn_img = image::load_from_memory(&img_bytes).map_err(|e| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid image at index {idx}: {e}"),
+            )
+        })?;
+        let emb = dinov3.embed_image(&dyn_img, input_size, req.pool)?;
+        embeddings.push(emb);
+    }
+
+    let dim = dinov3.cfg.hidden_size;
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    info!(
+        batch = embeddings.len(),
+        input_size,
+        pool = ?req.pool,
+        dim,
+        latency_ms,
+        "computed DINOv3 global embeddings"
+    );
+
+    Ok(Json(DinoV3EmbedResponse {
+        embeddings,
+        dim,
+        latency_ms,
+    }))
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -774,6 +842,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/slic", post(slic_segment))
         .route("/find_similar", post(find_similar))
         .route("/reid/extract", post(reid_extract))
+        .route("/dinov3/embed", post(dinov3_embed))
         .route("/autolabel/enroll", post(autolabel_enroll))
         .route("/autolabel/predict", post(autolabel_predict))
         .route("/autolabel/session/{session_id}", delete(autolabel_delete_session))

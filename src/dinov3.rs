@@ -3,9 +3,88 @@ use std::path::Path;
 
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::{conv2d, layer_norm, linear, linear_no_bias, Conv2d, Conv2dConfig, LayerNorm, Linear, VarBuilder};
+use image::imageops::FilterType;
+use image::DynamicImage;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::error::{EdgeTamError, Result};
+
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+/// Maximum number of images accepted per `POST /dinov3/embed` request (keeps peak VRAM < 50 MB
+/// and stays comfortably within the 32 MiB HTTP body limit).
+pub const DINOV3_MAX_EMBED_BATCH: usize = 32;
+
+/// Supported global pooling modes for DINOv3 image embeddings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DinoV3PoolMode {
+    Cls,
+    ClsPatch,
+}
+
+impl Default for DinoV3PoolMode {
+    fn default() -> Self {
+        Self::ClsPatch
+    }
+}
+
+/// Validate batch size for `/dinov3/embed` (`1..=DINOV3_MAX_EMBED_BATCH`).
+pub fn validate_embed_batch_len(len: usize) -> Result<()> {
+    if len == 0 {
+        return Err(EdgeTamError::InvalidState(
+            "images_base64 must not be empty".into(),
+        ));
+    }
+    if len > DINOV3_MAX_EMBED_BATCH {
+        return Err(EdgeTamError::InvalidState(format!(
+            "batch size {len} exceeds maximum allowed {DINOV3_MAX_EMBED_BATCH}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `input_size` for `/dinov3/embed` (`224` or `336`).
+pub fn validate_embed_input_size(input_size: usize) -> Result<usize> {
+    match input_size {
+        224 | 336 => Ok(input_size),
+        other => Err(EdgeTamError::InvalidState(format!(
+            "unsupported DINOv3 embed input_size {other}; expected 224 or 336"
+        ))),
+    }
+}
+
+/// L2-normalize `vec` in-place (safe on zero vectors).
+pub fn l2_normalize(vec: &mut [f32]) {
+    let norm = vec.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-6 {
+        for v in vec.iter_mut() {
+            *v /= norm;
+        }
+    }
+}
+
+/// Combine `cls` and `patch_mean` vectors according to `pool` and return an L2-normalized embedding.
+pub fn pool_cls_patch(cls: &[f32], patch_mean: &[f32], pool: DinoV3PoolMode) -> Vec<f32> {
+    let mut cls_n = cls.to_vec();
+    l2_normalize(&mut cls_n);
+    match pool {
+        DinoV3PoolMode::Cls => cls_n,
+        DinoV3PoolMode::ClsPatch => {
+            let mut pm_n = patch_mean.to_vec();
+            l2_normalize(&mut pm_n);
+            let mut combined: Vec<f32> = cls_n
+                .iter()
+                .zip(pm_n.iter())
+                .map(|(&c, &p)| 0.5 * (c + p))
+                .collect();
+            l2_normalize(&mut combined);
+            combined
+        }
+    }
+}
 
 /// Configuration for DINOv3 Vision Transformer (default: `dinov3-vits16-pretrain-lvd1689m`).
 #[derive(Debug, Clone)]
@@ -296,9 +375,9 @@ impl DinoV3VitS16 {
         })
     }
 
-    /// Run DINOv3 on an ImageNet-normalized NCHW tensor `[1, 3, H, W]` (H, W divisible by 16)
-    /// and return dense patch features of shape `[1, hidden_size, H/16, W/16]`.
-    pub fn forward_patch_map(&self, img_nchw: &Tensor) -> Result<Tensor> {
+    /// Run the DINOv3 ViT backbone on `[1, 3, H, W]` and return `(normed_tokens, gh, gw)`
+    /// where `normed_tokens` has shape `[1, 1 + num_register_tokens + gh*gw, hidden_size]`.
+    fn forward_tokens(&self, img_nchw: &Tensor) -> Result<(Tensor, usize, usize)> {
         let (b, c, h, w) = img_nchw.dims4()?;
         if b != 1 || c != 3 || h % self.cfg.patch_size != 0 || w % self.cfg.patch_size != 0 {
             return Err(EdgeTamError::InvalidState(format!(
@@ -329,12 +408,150 @@ impl DinoV3VitS16 {
         }
 
         let x = self.norm.forward(&x)?;
+        Ok((x, gh, gw))
+    }
+
+    /// Run DINOv3 on an ImageNet-normalized NCHW tensor `[1, 3, H, W]` (H, W divisible by 16)
+    /// and return dense patch features of shape `[1, hidden_size, H/16, W/16]`.
+    pub fn forward_patch_map(&self, img_nchw: &Tensor) -> Result<Tensor> {
+        let (x, gh, gw) = self.forward_tokens(img_nchw)?;
+        let n_patches = gh * gw;
+        let prefix_tokens = 1 + self.cfg.num_register_tokens;
         let patch_out = x
             .narrow(1, prefix_tokens, n_patches)?
-            .reshape((b, gh, gw, self.cfg.hidden_size))?
+            .reshape((1, gh, gw, self.cfg.hidden_size))?
             .permute((0, 3, 1, 2))?
             .contiguous()?;
 
         Ok(patch_out)
+    }
+
+    /// Preprocess a `DynamicImage` into an ImageNet-normalized NCHW tensor `[1, 3, size, size]`.
+    pub fn preprocess_image(&self, dyn_img: &DynamicImage, input_size: usize) -> Result<Tensor> {
+        let rgb = dyn_img.to_rgb8();
+        let sz = input_size as u32;
+        let resized = image::imageops::resize(&rgb, sz, sz, FilterType::Triangle);
+        let hw = input_size * input_size;
+        let mut data = vec![0.0f32; 3 * hw];
+        for (idx, pixel) in resized.pixels().enumerate() {
+            for c in 0..3 {
+                data[c * hw + idx] =
+                    (pixel[c] as f32 / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+            }
+        }
+        Ok(Tensor::from_vec(
+            data,
+            (1, 3, input_size, input_size),
+            &self.device,
+        )?)
+    }
+
+    /// Extract a global L2-normalized embedding (`hidden_size` = 384-dim) from `[1, 3, H, W]`.
+    pub fn forward_embedding(
+        &self,
+        img_nchw: &Tensor,
+        pool: DinoV3PoolMode,
+    ) -> Result<Vec<f32>> {
+        let (x, gh, gw) = self.forward_tokens(img_nchw)?;
+        let n_patches = gh * gw;
+        let prefix_tokens = 1 + self.cfg.num_register_tokens;
+
+        let cls_vec = x
+            .narrow(1, 0, 1)?
+            .squeeze(0)?
+            .squeeze(0)?
+            .to_vec1::<f32>()?;
+
+        match pool {
+            DinoV3PoolMode::Cls => Ok(pool_cls_patch(&cls_vec, &[], DinoV3PoolMode::Cls)),
+            DinoV3PoolMode::ClsPatch => {
+                let patch_mean = x
+                    .narrow(1, prefix_tokens, n_patches)?
+                    .mean(1)?
+                    .squeeze(0)?
+                    .to_vec1::<f32>()?;
+                Ok(pool_cls_patch(&cls_vec, &patch_mean, DinoV3PoolMode::ClsPatch))
+            }
+        }
+    }
+
+    /// Convenience helper: validate `input_size` (`224` or `336`), preprocess `dyn_img`, and
+    /// extract a global L2-normalized DINOv3 embedding.
+    pub fn embed_image(
+        &self,
+        dyn_img: &DynamicImage,
+        input_size: usize,
+        pool: DinoV3PoolMode,
+    ) -> Result<Vec<f32>> {
+        let valid_size = validate_embed_input_size(input_size)?;
+        let tensor = self.preprocess_image(dyn_img, valid_size)?;
+        self.forward_embedding(&tensor, pool)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dinov3_pool_and_l2_norm() {
+        let cls = vec![3.0f32, 4.0, 0.0];
+        let patch = vec![0.0f32, 3.0, 4.0];
+
+        let only_cls = pool_cls_patch(&cls, &patch, DinoV3PoolMode::Cls);
+        let norm_cls: f32 = only_cls.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm_cls - 1.0).abs() < 1e-5);
+        assert!((only_cls[0] - 0.6).abs() < 1e-5);
+        assert!((only_cls[1] - 0.8).abs() < 1e-5);
+
+        let combined = pool_cls_patch(&cls, &patch, DinoV3PoolMode::ClsPatch);
+        let norm_comb: f32 = combined.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm_comb - 1.0).abs() < 1e-5);
+        assert!(combined[0] > 0.0 && combined[1] > combined[0] && combined[2] > 0.0);
+
+        let mut zero = vec![0.0f32; 4];
+        l2_normalize(&mut zero);
+        assert!(zero.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_dinov3_validate_batch_and_input_size() {
+        assert!(validate_embed_batch_len(0).is_err());
+        assert!(validate_embed_batch_len(1).is_ok());
+        assert!(validate_embed_batch_len(DINOV3_MAX_EMBED_BATCH).is_ok());
+        assert!(validate_embed_batch_len(DINOV3_MAX_EMBED_BATCH + 1).is_err());
+
+        assert_eq!(validate_embed_input_size(224).unwrap(), 224);
+        assert_eq!(validate_embed_input_size(336).unwrap(), 336);
+        assert!(validate_embed_input_size(128).is_err());
+        assert!(validate_embed_input_size(225).is_err());
+    }
+
+    #[test]
+    fn test_dinov3_forward_embedding_shape() {
+        // Tiny ViT config on CPU to verify end-to-end tensor flow without loading weights
+        let cfg = DinoV3Config {
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_heads: 2,
+            num_layers: 1,
+            num_register_tokens: 2,
+            patch_size: 16,
+            rope_theta: 100.0,
+            layer_norm_eps: 1e-5,
+        };
+        let dev = Device::Cpu;
+        let vb = VarBuilder::zeros(DType::F32, &dev);
+        let model = DinoV3VitS16::from_vb(cfg, vb, &dev).unwrap();
+
+        let input = Tensor::ones((1, 3, 32, 32), DType::F32, &dev).unwrap();
+        let emb_cls = model.forward_embedding(&input, DinoV3PoolMode::Cls).unwrap();
+        let emb_cp = model
+            .forward_embedding(&input, DinoV3PoolMode::ClsPatch)
+            .unwrap();
+        assert_eq!(emb_cls.len(), 16);
+        assert_eq!(emb_cp.len(), 16);
+        assert!(emb_cls.iter().all(|v| v.is_finite()));
+        assert!(emb_cp.iter().all(|v| v.is_finite()));
     }
 }

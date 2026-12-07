@@ -15,7 +15,10 @@ pub use autolabel::{
     AutoLabelSessionManager, EnrollExemplar, ExemplarSignature, OneShotAutoLabeler,
 };
 pub use config::EdgeTamConfig;
-pub use dinov3::{DinoV3Config, DinoV3VitS16};
+pub use dinov3::{
+    validate_embed_batch_len, validate_embed_input_size, DinoV3Config, DinoV3PoolMode,
+    DinoV3VitS16, DINOV3_MAX_EMBED_BATCH,
+};
 pub use engine::EdgeTamEngine;
 pub use error::{EdgeTamError, Result};
 pub use osnet::{MaskCropper, OsNetInt8, QuantizedConv2d};
