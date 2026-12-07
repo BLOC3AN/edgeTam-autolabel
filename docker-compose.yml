@@ -4,8 +4,8 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        CUDA_COMPUTE_CAP: ${CUDA_COMPUTE_CAP:-70}
-    image: edgetam-autolabel:cuda12.2
+        CUDA_COMPUTE_CAP: ${CUDA_COMPUTE_CAP:-86}
+    image: edgetam-autolabel:cuda12.6
     container_name: edgetam-server
     restart: unless-stopped
     env_file:
@@ -18,12 +18,12 @@ services:
       EDGETAM_GPU_INDEX: "0"
       EDGETAM_IMG_SIZE: "${EDGETAM_IMG_SIZE:-1024}"
       EDGETAM_MODEL_PATH: "/app/models/edgetam.safetensors"
-      DINOV3_MODEL_PATH: "/app/models/dinov3_vits16.safetensors"
+      DINOV3_MODEL_PATH: "${DINOV3_MODEL_PATH-/app/models/dinov3_vits16.safetensors}"
       OSNET_MODEL_PATH: "/app/models/osnet_x0_25.safetensors"
       SESSION_TTL_SECS: "${SESSION_TTL_SECS:-1800}"
       RUST_LOG: "${RUST_LOG:-info}"
     ports:
-      - "127.0.0.1:${SERVER_PORT:-8091}:8091"
+      - "${SERVER_BIND_HOST:-127.0.0.1}:${SERVER_PORT:-8091}:8091"
     volumes:
       - ./models:/app/models:ro
     deploy:
@@ -31,5 +31,5 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["3"]
+              device_ids: ["${GPU_ID:-0}"]
               capabilities: [gpu]

@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-# ---- Stage 1: Builder (CUDA 12.2 + Rust) ----
-FROM nvidia/cuda:12.2.2-devel-ubuntu22.04 AS builder
+# ---- Stage 1: Builder (CUDA 12.6 + Rust) ----
+FROM nvidia/cuda:12.6.3-devel-ubuntu22.04 AS builder
 
-ARG CUDA_COMPUTE_CAP=70
+# RTX 3060 (Ampere GA106) = 86. Override via --build-arg CUDA_COMPUTE_CAP=<cc>
+ARG CUDA_COMPUTE_CAP=86
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
     CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP} \
@@ -21,18 +22,18 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 
 WORKDIR /app
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY tests ./tests
 
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/app/target \
-    cargo build --release --features cuda --bin edgetam-server \
-    && cp /app/target/release/edgetam-server /usr/local/bin/edgetam-server
+    cargo build --release --locked --features cuda --bin edgetam-server \
+    && cp /app/target/release/edgetam-server /usr/local/bin/edgetam-server \
+    && strip /usr/local/bin/edgetam-server
 
-# ---- Stage 2: Minimal CUDA 12.2 Runtime ----
-FROM nvidia/cuda:12.2.2-runtime-ubuntu22.04 AS runtime
+# ---- Stage 2: Ultra-Minimal CUDA 12.6 Runtime (base + required libs only) ----
+FROM nvidia/cuda:12.6.3-base-ubuntu22.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     SERVER_HOST=0.0.0.0 \
@@ -49,6 +50,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    cuda-cudart-12-6 \
+    libcublas-12-6 \
+    libcurand-12-6 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

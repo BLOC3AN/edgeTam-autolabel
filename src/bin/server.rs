@@ -680,7 +680,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let osnet_path = std::path::Path::new("./models/osnet_x0_25.safetensors");
+    let osnet_path = engine.config.osnet_model_path.as_path();
     let osnet = if osnet_path.exists() {
         OsNetInt8::from_safetensors(osnet_path, &engine.device)?
     } else {

@@ -11,6 +11,7 @@ pub struct EdgeTamConfig {
     pub gpu_index: usize,
     pub img_size: usize,
     pub model_path: PathBuf,
+    pub osnet_model_path: PathBuf,
     pub dinov3_model_path: Option<PathBuf>,
     pub rust_log: String,
     pub server_host: String,
@@ -40,6 +41,10 @@ impl EdgeTamConfig {
             env::var("EDGETAM_MODEL_PATH")
                 .unwrap_or_else(|_| "./models/edgetam.safetensors".to_string()),
         );
+        let osnet_model_path = PathBuf::from(
+            env::var("OSNET_MODEL_PATH")
+                .unwrap_or_else(|_| "./models/osnet_x0_25.safetensors".to_string()),
+        );
         let dinov3_model_path = match env::var("DINOV3_MODEL_PATH") {
             Ok(v) if v.trim().is_empty() => None,
             Ok(v) => Some(PathBuf::from(v)),
@@ -61,6 +66,7 @@ impl EdgeTamConfig {
             gpu_index,
             img_size,
             model_path = %model_path.display(),
+            osnet_model_path = %osnet_model_path.display(),
             "EdgeTAM configuration initialized"
         );
 
@@ -69,6 +75,7 @@ impl EdgeTamConfig {
             gpu_index,
             img_size,
             model_path,
+            osnet_model_path,
             dinov3_model_path,
             rust_log,
             server_host,
