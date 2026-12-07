@@ -1204,6 +1204,167 @@ impl OneShotAutoLabeler {
         true
     }
 
+    /// Sample high-confidence `pos_points` (on the object's DINOv3 heatmap peak) and
+    /// `neg_points` (on zero/low-heat background cells leaked inside Pass 1's `det1.mask`),
+    /// returning `(pos_pts_model, neg_pts_model, heat_box_px)` in `img_sz` and pixel spaces.
+    pub fn sample_heatmap_pvs_prompts(
+        heat: &[f32],
+        gw: usize,
+        gh: usize,
+        det1: &Detection,
+        iw: f32,
+        ih: f32,
+        img_sz: f32,
+        max_pos: usize,
+        max_neg: usize,
+    ) -> (Vec<Point>, Vec<Point>, Option<BoundingBox>) {
+        let mw = det1.mask.width as usize;
+        let mh = det1.mask.height as usize;
+        if gw == 0
+            || gh == 0
+            || heat.len() != gw * gh
+            || mw == 0
+            || mh == 0
+            || det1.mask.data.len() != mw * mh
+            || iw <= 0.0
+            || ih <= 0.0
+        {
+            return (Vec::new(), Vec::new(), None);
+        }
+
+        let gx0 = ((det1.bbox.x0 / mw as f32) * gw as f32)
+            .floor()
+            .clamp(0.0, (gw - 1) as f32) as usize;
+        let gy0 = ((det1.bbox.y0 / mh as f32) * gh as f32)
+            .floor()
+            .clamp(0.0, (gh - 1) as f32) as usize;
+        let gx1 = ((det1.bbox.x1 / mw as f32) * gw as f32)
+            .ceil()
+            .clamp((gx0 + 1) as f32, gw as f32) as usize;
+        let gy1 = ((det1.bbox.y1 / mh as f32) * gh as f32)
+            .ceil()
+            .clamp((gy0 + 1) as f32, gh as f32) as usize;
+
+        let mut fg_cells: Vec<(usize, usize, f32)> = Vec::new();
+        let mut local_max = 0.0f32;
+        for gy in gy0..gy1 {
+            let my = (((gy as f32 + 0.5) / gh as f32) * mh as f32)
+                .floor()
+                .clamp(0.0, (mh - 1) as f32) as usize;
+            for gx in gx0..gx1 {
+                let mx = (((gx as f32 + 0.5) / gw as f32) * mw as f32)
+                    .floor()
+                    .clamp(0.0, (mw - 1) as f32) as usize;
+                if det1.mask.data[my * mw + mx] > 0 {
+                    let hv = heat[gy * gw + gx];
+                    local_max = local_max.max(hv);
+                    fg_cells.push((gx, gy, hv));
+                }
+            }
+        }
+        if local_max <= 0.0 || fg_cells.is_empty() {
+            return (Vec::new(), Vec::new(), None);
+        }
+
+        let mut pos_cands: Vec<(usize, usize, f32)> = fg_cells
+            .iter()
+            .copied()
+            .filter(|&(_, _, hv)| hv >= 0.45 * local_max)
+            .collect();
+        pos_cands.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        let min_sep2 = 1.5f32 * 1.5f32;
+        let mut chosen_pos: Vec<(usize, usize)> = Vec::with_capacity(max_pos);
+        for (gx, gy, _) in pos_cands {
+            if chosen_pos.len() >= max_pos {
+                break;
+            }
+            let too_close = chosen_pos.iter().any(|&(px, py)| {
+                let dx = gx as f32 - px as f32;
+                let dy = gy as f32 - py as f32;
+                dx * dx + dy * dy < min_sep2
+            });
+            if !too_close {
+                chosen_pos.push((gx, gy));
+            }
+        }
+
+        // Negative candidates: foreground cells in Pass 1 mask with <= 12% of local peak heat
+        let mut neg_cands: Vec<(usize, usize, f32)> = fg_cells
+            .iter()
+            .copied()
+            .filter(|&(gx, gy, hv)| {
+                if hv > 0.12 * local_max {
+                    return false;
+                }
+                !chosen_pos.iter().any(|&(px, py)| {
+                    let dx = gx as f32 - px as f32;
+                    let dy = gy as f32 - py as f32;
+                    dx * dx + dy * dy < min_sep2
+                })
+            })
+            .map(|(gx, gy, _)| {
+                let d2_pos = chosen_pos
+                    .iter()
+                    .map(|&(px, py)| {
+                        let dx = gx as f32 - px as f32;
+                        let dy = gy as f32 - py as f32;
+                        dx * dx + dy * dy
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                (gx, gy, d2_pos)
+            })
+            .collect();
+        neg_cands.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        let mut chosen_neg: Vec<(usize, usize)> = Vec::with_capacity(max_neg);
+        for (gx, gy, _) in neg_cands {
+            if chosen_neg.len() >= max_neg {
+                break;
+            }
+            let too_close = chosen_neg.iter().any(|&(nx, ny)| {
+                let dx = gx as f32 - nx as f32;
+                let dy = gy as f32 - ny as f32;
+                dx * dx + dy * dy < min_sep2
+            });
+            if !too_close {
+                chosen_neg.push((gx, gy));
+            }
+        }
+
+        let to_model_pt = |gx: usize, gy: usize| Point {
+            x: ((gx as f32 + 0.5) / gw as f32) * img_sz,
+            y: ((gy as f32 + 0.5) / gh as f32) * img_sz,
+        };
+        let pos_pts: Vec<Point> = chosen_pos.iter().map(|&(gx, gy)| to_model_pt(gx, gy)).collect();
+        let neg_pts: Vec<Point> = chosen_neg.iter().map(|&(gx, gy)| to_model_pt(gx, gy)).collect();
+
+        // Tight heat-guided target bbox in pixel coordinates (cells >= 30% of local peak)
+        let (mut hx0, mut hy0, mut hx1, mut hy1) = (gw, gh, 0usize, 0usize);
+        let mut any_hot = false;
+        for &(gx, gy, hv) in &fg_cells {
+            if hv >= 0.30 * local_max {
+                hx0 = hx0.min(gx);
+                hy0 = hy0.min(gy);
+                hx1 = hx1.max(gx);
+                hy1 = hy1.max(gy);
+                any_hot = true;
+            }
+        }
+        let heat_box_px = if any_hot {
+            Some(BoundingBox {
+                x0: (hx0 as f32 * iw / gw as f32).clamp(0.0, iw),
+                y0: (hy0 as f32 * ih / gh as f32).clamp(0.0, ih),
+                x1: ((hx1 + 1) as f32 * iw / gw as f32).clamp(0.0, iw),
+                y1: ((hy1 + 1) as f32 * ih / gh as f32).clamp(0.0, ih),
+            })
+        } else {
+            None
+        };
+
+        (pos_pts, neg_pts, heat_box_px)
+    }
+
     /// Returns true if this object requires Adaptive SAHI tiling given `feat_grid` and effective `params`.
     pub fn needs_sahi(&self, feat_grid: f32, params: &AutoLabelParams) -> bool {
         if params.sahi_force {
@@ -1625,8 +1786,8 @@ impl OneShotAutoLabeler {
 
         let expected_cells = eff_area_norm * (w * h) as f32;
         let min_l1_cells = (expected_cells * 0.15).round().clamp(1.0, 4.0) as usize;
-        let min_prop_w = eff_w_norm * iw * 0.85;
-        let min_prop_h = eff_h_norm * ih * 0.85;
+        let min_prop_w = eff_w_norm * iw * 0.55;
+        let min_prop_h = eff_h_norm * ih * 0.55;
 
         let clusters: Vec<Vec<usize>> = if params.use_meanshift {
             Self::bilateral_meanshift_clusters(
@@ -1804,29 +1965,45 @@ impl OneShotAutoLabeler {
             let dec1 = model.segment_pvs(&fpn_feats, &pvs1)?;
             let (det1, centroid1) = Self::select_mask_for_box(&dec1, &cand_box, iw, ih)?;
 
-            // Pass 2 (tight-box refinement: tighten box to largest mask component + centroid point)
+            // Pass 2 (heatmap-guided refinement: hot pos_points + low-heat neg_points + multimask)
             let tight_px1 = det1.bbox_px(dyn_img.width(), dyn_img.height());
-            let box_m2 = BoundingBox {
-                x0: tight_px1.x0 * img_sz / iw,
-                y0: tight_px1.y0 * img_sz / ih,
-                x1: tight_px1.x1 * img_sz / iw,
-                y1: tight_px1.y1 * img_sz / ih,
-            };
-            let mut pos_pts = Vec::new();
-            if let Some((cx, cy)) = centroid1 {
-                pos_pts.push(Point {
-                    x: cx * img_sz / det1.mask.width as f32,
-                    y: cy * img_sz / det1.mask.height as f32,
-                });
+            let (mut pos_pts, neg_pts, heat_box_px) =
+                Self::sample_heatmap_pvs_prompts(&heat, w, h, &det1, iw, ih, img_sz, 2, 4);
+            if pos_pts.is_empty() {
+                if let Some((cx, cy)) = centroid1 {
+                    pos_pts.push(Point {
+                        x: cx * img_sz / det1.mask.width as f32,
+                        y: cy * img_sz / det1.mask.height as f32,
+                    });
+                }
             }
+            let select_target_px = heat_box_px.as_ref().unwrap_or(&tight_px1);
+            let pvs2_box_px = if let Some(ref hb) = heat_box_px {
+                let pad_x = (hb.x1 - hb.x0).max(1.0) * 0.10;
+                let pad_y = (hb.y1 - hb.y0).max(1.0) * 0.10;
+                BoundingBox {
+                    x0: (hb.x0 - pad_x).max(tight_px1.x0).clamp(0.0, iw),
+                    y0: (hb.y0 - pad_y).max(tight_px1.y0).clamp(0.0, ih),
+                    x1: (hb.x1 + pad_x).min(tight_px1.x1).clamp(0.0, iw),
+                    y1: (hb.y1 + pad_y).min(tight_px1.y1).clamp(0.0, ih),
+                }
+            } else {
+                tight_px1.clone()
+            };
+            let box_m2 = BoundingBox {
+                x0: pvs2_box_px.x0 * img_sz / iw,
+                y0: pvs2_box_px.y0 * img_sz / ih,
+                x1: pvs2_box_px.x1 * img_sz / iw,
+                y1: pvs2_box_px.y1 * img_sz / ih,
+            };
             let pvs2 = PvsParams {
                 pos_points: pos_pts,
-                neg_points: Vec::new(),
+                neg_points: neg_pts,
                 bbox: Some(box_m2),
-                multimask: false,
+                multimask: true,
             };
             let dec2 = model.segment_pvs(&fpn_feats, &pvs2)?;
-            let (det, _) = Self::select_mask_for_box(&dec2, &tight_px1, iw, ih)?;
+            let (det, _) = Self::select_mask_for_box(&dec2, select_target_px, iw, ih)?;
 
             if det.iou_score < params.min_iou_score || det.mask.obj_score < params.min_obj_score {
                 continue;
@@ -2935,5 +3112,58 @@ mod tests {
         let s_noise = lbl.score_dino_crop_gallery(&[0.0, 0.0, 1.0]).unwrap();
         assert!(s_match >= lbl.params.l3_min_crop_cosine);
         assert!(s_noise < lbl.params.l3_min_crop_cosine);
+    }
+
+    #[test]
+    fn test_sample_heatmap_pvs_prompts_separates_object_from_leaked_background() {
+        let (gw, gh) = (10usize, 10usize);
+        let (mw, mh) = (100usize, 100usize);
+        let mut heat = vec![0.0f32; gw * gh];
+        // True object sits only in the lower half (rows 6..9, cols 2..8)
+        for gy in 6..9 {
+            for gx in 2..8 {
+                heat[gy * gw + gx] = 0.9;
+            }
+        }
+        // Pass 1 mask leaked upward into background rows 2..6 (y in 20..90, x in 20..80)
+        let mut mask_data = vec![0u8; mw * mh];
+        for y in 20..90 {
+            for x in 20..80 {
+                mask_data[y * mw + x] = 255;
+            }
+        }
+        let det1 = Detection {
+            bbox: BoundingBox {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 80.0,
+                y1: 90.0,
+            },
+            score: 0.8,
+            iou_score: 0.8,
+            instance_id: Some(0),
+            mask: Mask {
+                width: mw as u32,
+                height: mh as u32,
+                iou_score: 0.8,
+                obj_score: 0.9,
+                instance_id: Some(0),
+                data: mask_data,
+            },
+        };
+
+        let (pos_pts, neg_pts, heat_box_opt) =
+            OneShotAutoLabeler::sample_heatmap_pvs_prompts(
+                &heat, gw, gh, &det1, 1000.0, 1000.0, 1024.0, 2, 4,
+            );
+        assert!(!pos_pts.is_empty());
+        assert!(!neg_pts.is_empty());
+        // Positive points must fall inside object region (y >= 60% of 1024)
+        assert!(pos_pts.iter().all(|p| p.y >= 600.0));
+        // Negative points must fall inside leaked upper background region (y < 60% of 1024)
+        assert!(neg_pts.iter().all(|p| p.y < 600.0));
+        // Heat-guided box should drop the leaked upper background (y0 ~ 600 px, not 200 px)
+        let hb = heat_box_opt.expect("heat_box_px should exist");
+        assert!(hb.y0 >= 590.0 && hb.y1 <= 910.0);
     }
 }
