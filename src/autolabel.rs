@@ -142,9 +142,9 @@ impl AutoLabelParams {
                 self.w_scale = d.w_scale;
             }
             AutoLabelPreset::Occlusion => {
-                self.l2_relative_margin = 0.25;
-                self.l2_min_reid_cosine = 0.42;
-                self.l2_accept_threshold = 0.58;
+                self.l2_relative_margin = 0.20;
+                self.l2_min_reid_cosine = 0.48;
+                self.l2_accept_threshold = 0.62;
                 self.w_fpn = 0.55;
                 self.w_reid = 0.35;
                 self.w_scale = 0.10;
@@ -877,6 +877,44 @@ impl OneShotAutoLabeler {
             .fold(0.0f32, f32::max)
     }
 
+    /// Consistently score a candidate against each individual exemplar in `self.gallery`
+    /// without mixing FPN, ReID, and scale maxima across different exemplars.
+    /// Returns `Some((s_fpn, s_bg, s_reid, s_final))` for the best-scoring exemplar that
+    /// satisfies the L2 foreground-vs-background margin gate, or `None` if all exemplars
+    /// fail the fg-bg contrast gate.
+    pub fn score_candidate_gallery(
+        &self,
+        cand_fpn: &[f32],
+        cand_reid: &[f32],
+        det_area_norm: f32,
+        scale_to_tile: (f32, f32),
+        params: &AutoLabelParams,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let (sx, sy) = scale_to_tile;
+        let mut best: Option<(f32, f32, f32, f32)> = None;
+        for sig in &self.gallery {
+            let s_fpn = Self::cosine(cand_fpn, &sig.proto_fpn);
+            let has_bg = !sig.bg_protos.is_empty();
+            let s_bg = if has_bg {
+                Self::max_bg_cosine(cand_fpn, &sig.bg_protos)
+            } else {
+                0.0
+            };
+            if has_bg && (s_fpn - s_bg) < params.l2_min_fg_bg_margin {
+                continue;
+            }
+            let s_reid = Self::cosine(cand_reid, &sig.proto_reid);
+            let eff_area = (sig.area_norm * sx * sy).min(1.0).max(1e-6);
+            let ratio = (det_area_norm / eff_area).max(1e-6);
+            let s_scale = (-ratio.ln().abs()).exp();
+            let s_final = params.w_fpn * s_fpn + params.w_reid * s_reid + params.w_scale * s_scale;
+            if best.map_or(true, |b| s_final > b.3) {
+                best = Some((s_fpn, s_bg, s_reid, s_final));
+            }
+        }
+        best
+    }
+
     /// Returns true if this object requires Adaptive SAHI tiling given `feat_grid` and effective `params`.
     pub fn needs_sahi(&self, feat_grid: f32, params: &AutoLabelParams) -> bool {
         if params.sahi_force {
@@ -1256,7 +1294,7 @@ impl OneShotAutoLabeler {
 
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let img_sz = model.hparams.img_size as f32;
-        let (eff_w_norm, eff_h_norm, eff_area_norm, min_eff_area, max_eff_area) =
+        let (eff_w_norm, eff_h_norm, eff_area_norm, _, _) =
             self.gallery_geometry(scale_to_tile);
 
         let (nr, d, h, w) = Self::normalized_fpn_grid(dense_feat)?;
@@ -1509,9 +1547,9 @@ impl OneShotAutoLabeler {
             let det_area_norm = ((tight_px.x1 - tight_px.x0).max(0.0)
                 * (tight_px.y1 - tight_px.y0).max(0.0))
                 / (iw * ih);
-            if max_eff_area > 0.0
-                && (det_area_norm > params.l1_max_area_ratio * max_eff_area
-                    || det_area_norm < params.l1_min_area_ratio * min_eff_area)
+            if eff_area_norm > 0.0
+                && (det_area_norm > params.l1_max_area_ratio * eff_area_norm
+                    || det_area_norm < params.l1_min_area_ratio * eff_area_norm)
             {
                 continue;
             }
@@ -1532,18 +1570,6 @@ impl OneShotAutoLabeler {
                 det.mask.height,
                 Some(&norm_box),
             );
-            let (s_fpn, s_bg, has_bg) = self.score_fpn_gallery(&cand_fpn);
-            if has_bg && (s_fpn - s_bg) < params.l2_min_fg_bg_margin {
-                debug!(
-                    object_id,
-                    s_fpn,
-                    s_bg,
-                    margin = s_fpn - s_bg,
-                    "rejected candidate by L2 fg-bg contrast gate"
-                );
-                continue;
-            }
-
             let (crop_t, _) = MaskCropper::extract_masked_crop(
                 dyn_img,
                 &tight_px,
@@ -1555,9 +1581,19 @@ impl OneShotAutoLabeler {
                 &osnet.device,
             )?;
             let cand_reid = osnet.forward(&crop_t)?.squeeze(0)?.to_vec1::<f32>()?;
-            let s_reid = self.score_reid_gallery(&cand_reid);
-            let s_scale = self.score_scale_gallery(det_area_norm, scale_to_tile);
-            let s_final = params.w_fpn * s_fpn + params.w_reid * s_reid + params.w_scale * s_scale;
+            let Some((s_fpn, s_bg, s_reid, s_final)) = self.score_candidate_gallery(
+                &cand_fpn,
+                &cand_reid,
+                det_area_norm,
+                scale_to_tile,
+                params,
+            ) else {
+                debug!(
+                    object_id,
+                    "rejected candidate by per-exemplar L2 fg-bg contrast gate"
+                );
+                continue;
+            };
 
             if s_fpn >= params.l2_min_fpn_cosine
                 && s_reid >= params.l2_min_reid_cosine
@@ -2159,6 +2195,17 @@ impl AutoLabelSessionManager {
             }
         }
 
+        let mut margins_by_obj: HashMap<usize, f32> = HashMap::new();
+        for &obj_id in &target_ids {
+            if let Some(lbl) = session.labelers.get(&obj_id) {
+                let eff_params = lbl.params.resolve_effective(preset, params_override);
+                margins_by_obj.insert(obj_id, eff_params.l2_relative_margin);
+            }
+        }
+
+        // Global relative-margin filtering per object_id across all SAHI tiles + full-frame
+        let mut all_matches = Self::filter_global_relative_margin(all_matches, &margins_by_obj);
+
         // Global NMS (same object_id IoU > 0.40) + Cross-object overlap resolution (IoU > 0.50)
         all_matches.sort_by(|a, b| b.s_final.total_cmp(&a.s_final));
         let mut resolved: Vec<AutoLabelMatch> = Vec::with_capacity(all_matches.len());
@@ -2176,6 +2223,32 @@ impl AutoLabelSessionManager {
             }
         }
         Ok(resolved)
+    }
+
+    /// Filter merged matches across all SAHI tiles and full-frame predictions using each object's
+    /// global `best_score - l2_relative_margin` so low-scoring noise from empty tiles cannot survive.
+    pub fn filter_global_relative_margin(
+        matches: Vec<AutoLabelMatch>,
+        margins_by_obj: &HashMap<usize, f32>,
+    ) -> Vec<AutoLabelMatch> {
+        let mut best_by_obj: HashMap<usize, f32> = HashMap::new();
+        for m in &matches {
+            best_by_obj
+                .entry(m.object_id)
+                .and_modify(|b| *b = b.max(m.s_final))
+                .or_insert(m.s_final);
+        }
+        matches
+            .into_iter()
+            .filter(|m| {
+                let best = best_by_obj.get(&m.object_id).copied().unwrap_or(0.0);
+                let margin = margins_by_obj
+                    .get(&m.object_id)
+                    .copied()
+                    .unwrap_or_else(|| AutoLabelParams::default().l2_relative_margin);
+                m.s_final >= best - margin
+            })
+            .collect()
     }
 }
 
@@ -2211,9 +2284,9 @@ mod tests {
     fn test_occlusion_preset_and_override() {
         let base = AutoLabelParams::default();
         let occ = base.resolve_effective(Some(AutoLabelPreset::Occlusion), None);
-        assert!((occ.l2_relative_margin - 0.25).abs() < 1e-6);
-        assert!((occ.l2_min_reid_cosine - 0.42).abs() < 1e-6);
-        assert!((occ.l2_accept_threshold - 0.58).abs() < 1e-6);
+        assert!((occ.l2_relative_margin - 0.20).abs() < 1e-6);
+        assert!((occ.l2_min_reid_cosine - 0.48).abs() < 1e-6);
+        assert!((occ.l2_accept_threshold - 0.62).abs() < 1e-6);
         assert!((occ.w_scale - 0.10).abs() < 1e-6);
         assert!(((occ.w_fpn + occ.w_reid + occ.w_scale) - 1.0).abs() < 1e-6);
 
@@ -2228,6 +2301,81 @@ mod tests {
         // Base params must remain untouched
         assert!((base.l2_accept_threshold - 0.65).abs() < 1e-6);
         assert!(!base.sahi_force);
+    }
+
+    #[test]
+    fn test_multishot_consistent_exemplar_scoring() {
+        let mut lbl = OneShotAutoLabeler::new(AutoLabelParams::default());
+        lbl.gallery.push(make_sig(
+            vec![1.0, 0.0, 0.0],
+            vec![],
+            vec![1.0, 0.0],
+            100.0,
+            184.0,
+            1920.0,
+            1080.0,
+        ));
+        lbl.gallery.push(make_sig(
+            vec![0.0, 1.0, 0.0],
+            vec![],
+            vec![0.0, 1.0],
+            100.0,
+            184.0,
+            1920.0,
+            1080.0,
+        ));
+
+        let area = (100.0 / 1920.0) * (184.0 / 1080.0);
+        let params = AutoLabelParams::default();
+        // Candidate matching exemplar 0 on FPN but exemplar 1 on ReID (chimerical noise)
+        // must NOT combine max(FPN)=1.0 and max(ReID)=1.0.
+        let (_, _, _, s_final) = lbl
+            .score_candidate_gallery(&[1.0, 0.0, 0.0], &[0.0, 1.0], area, (1.0, 1.0), &params)
+            .expect("should return best single-exemplar score");
+        let expected_single = params.w_fpn * 1.0 + params.w_reid * 0.0 + params.w_scale * 1.0;
+        assert!((s_final - expected_single).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_global_relative_margin_filters_sahi_tile_false_positives() {
+        let make_match = |obj_id: usize, x0: f32, s_final: f32| AutoLabelMatch {
+            object_id: obj_id,
+            detection: Detection {
+                bbox: BoundingBox {
+                    x0,
+                    y0: 10.0,
+                    x1: x0 + 20.0,
+                    y1: 40.0,
+                },
+                score: s_final,
+                iou_score: 0.85,
+                instance_id: Some(obj_id),
+                mask: Mask {
+                    width: 256,
+                    height: 256,
+                    iou_score: 0.85,
+                    obj_score: 0.9,
+                    instance_id: Some(obj_id),
+                    data: Vec::new(),
+                },
+            },
+            s_fpn: s_final,
+            s_bg: 0.2,
+            s_reid: s_final,
+            s_final,
+        };
+        let matches = vec![
+            make_match(1, 100.0, 0.88), // Real dau-do in tile 2
+            make_match(1, 10.0, 0.63),  // Wall noise in empty tile 0 (0.88 - 0.20 = 0.68 > 0.63)
+            make_match(1, 130.0, 0.72), // Slightly occluded dau-do (within 0.20 margin)
+            make_match(0, 50.0, 0.70),  // cuc-lanh tracked independently
+        ];
+        let mut margins = HashMap::new();
+        margins.insert(0, 0.20);
+        margins.insert(1, 0.20);
+        let filtered = AutoLabelSessionManager::filter_global_relative_margin(matches, &margins);
+        assert_eq!(filtered.len(), 3);
+        assert!(filtered.iter().all(|m| !(m.object_id == 1 && (m.detection.bbox.x0 - 10.0).abs() < 1e-3)));
     }
 
     #[test]
