@@ -16,10 +16,11 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    validate_embed_batch_len, validate_embed_input_size, AutoLabelParams, AutoLabelParamsOverride,
-    AutoLabelPreset, AutoLabelSessionManager, BoundingBox, Detection, DinoV3PoolMode, DinoV3VitS16,
-    EdgeTamConfig, EdgeTamEngine, EnrollExemplar, FindSimilarParams, MaskCropper, OsNetInt8, Point,
-    PvsParams, SlicParams, SlicSegmenter, VisualTrackParams,
+    scale_pvs_params, validate_embed_batch_len, validate_embed_input_size, AutoLabelParams,
+    AutoLabelParamsOverride, AutoLabelPreset, AutoLabelSessionManager, BoundingBox, Detection,
+    DinoV3PoolMode, DinoV3VitS16, EdgeTamConfig, EdgeTamEngine, EnrollExemplar, FindSimilarParams,
+    MaskCropper, OsNetInt8, Point, PvsParams, SlicParams, SlicSegmenter, TrackCoordSpace,
+    TrackSessionManager, VisualTrackParams,
 };
 
 #[derive(Clone)]
@@ -28,6 +29,7 @@ struct AppState {
     osnet: Arc<OsNetInt8>,
     dinov3: Option<Arc<DinoV3VitS16>>,
     sessions: Arc<Mutex<AutoLabelSessionManager>>,
+    track_sessions: Arc<Mutex<TrackSessionManager>>,
 }
 
 struct ApiError(StatusCode, String);
@@ -94,6 +96,11 @@ struct SegmentResponse {
 #[derive(Deserialize)]
 struct TrackInitRequest {
     image_base64: String,
+    #[serde(default = "default_session_id")]
+    session_id: String,
+    /// Coordinate space of input prompts (`"model"` default for backward compatibility, or `"image_px"`).
+    #[serde(default)]
+    coord_space: TrackCoordSpace,
     #[serde(default)]
     exemplars: Vec<ExemplarItem>,
     #[serde(default)]
@@ -105,16 +112,33 @@ struct TrackInitRequest {
     multimask: bool,
 }
 
+#[derive(Serialize)]
+struct TrackInitResponse {
+    session_id: String,
+    frame_index: usize,
+    detections: Vec<DetectionDto>,
+    latency_ms: f64,
+}
+
 #[derive(Deserialize)]
 struct PropagateRequest {
     image_base64: String,
+    #[serde(default = "default_session_id")]
+    session_id: String,
 }
 
 #[derive(Serialize)]
 struct PropagateResponse {
+    session_id: String,
     frame_index: usize,
     detections: Vec<DetectionDto>,
     latency_ms: f64,
+}
+
+#[derive(Deserialize)]
+struct TrackResetRequest {
+    #[serde(default = "default_session_id")]
+    session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -371,46 +395,70 @@ async fn segment(
 async fn track_init(
     State(state): State<AppState>,
     Json(req): Json<TrackInitRequest>,
-) -> Result<Json<SegmentResponse>, ApiError> {
+) -> Result<Json<TrackInitResponse>, ApiError> {
     let t0 = Instant::now();
     let img_bytes = decode_image_b64(&req.image_base64)?;
 
     let mut eng = state.engine.lock().await;
-    eng.init_tracker(VisualTrackParams::default());
     eng.encode_image_bytes(&img_bytes)?;
-    let orig_size = eng.orig_size;
+    let orig_size = eng.orig_size.unwrap_or((
+        eng.config.img_size as u32,
+        eng.config.img_size as u32,
+    ));
+    let img_sz = eng.config.img_size;
+    let model = eng
+        .model
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "model not loaded".into()))?;
+    let fpn_feats = eng
+        .cached_fpn_feats
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "image not encoded".into()))?;
+
+    let mut track_mgr = state.track_sessions.lock().await;
+    let tracker = track_mgr.init_session(&req.session_id, VisualTrackParams::default());
 
     let mut detections = Vec::new();
     if !req.exemplars.is_empty() {
         for item in req.exemplars {
-            let pvs = PvsParams {
+            let raw_pvs = PvsParams {
                 pos_points: item.pos_points,
                 neg_points: item.neg_points,
                 bbox: Some(item.bbox),
                 multimask: req.multimask,
             };
-            let mut det = eng.tracker_add_instance(&pvs)?;
-            if let Some(tracker) = eng.tracker.as_mut() {
-                if let Some(last) = tracker.masklets.last_mut() {
-                    last.instance_id = item.object_id;
-                }
+            let pvs = scale_pvs_params(&raw_pvs, req.coord_space, orig_size, img_sz);
+            let mut det = tracker.add_instance(model, fpn_feats, &pvs)?;
+            if let Some(last) = tracker.masklets.last_mut() {
+                last.instance_id = item.object_id;
             }
             det.instance_id = Some(item.object_id);
             det.mask.instance_id = Some(item.object_id);
-            detections.push(to_dto(&det, orig_size)?);
+            detections.push(to_dto(&det, Some(orig_size))?);
         }
     } else {
-        let pvs = PvsParams {
+        let raw_pvs = PvsParams {
             pos_points: req.pos_points,
             neg_points: req.neg_points,
             bbox: req.bbox,
             multimask: req.multimask,
         };
-        let det = eng.tracker_add_instance(&pvs)?;
-        detections.push(to_dto(&det, orig_size)?);
+        let pvs = scale_pvs_params(&raw_pvs, req.coord_space, orig_size, img_sz);
+        let det = tracker.add_instance(model, fpn_feats, &pvs)?;
+        detections.push(to_dto(&det, Some(orig_size))?);
     }
 
-    Ok(Json(SegmentResponse {
+    let frame_index = tracker.frame_index;
+    info!(
+        session_id = %req.session_id,
+        coord_space = ?req.coord_space,
+        objects = detections.len(),
+        "initialized tracker session"
+    );
+
+    Ok(Json(TrackInitResponse {
+        session_id: req.session_id,
+        frame_index,
         detections,
         latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }))
@@ -424,9 +472,21 @@ async fn track_propagate(
     let img_bytes = decode_image_b64(&req.image_base64)?;
 
     let mut eng = state.engine.lock().await;
-    let res = eng.propagate_frame_bytes(&img_bytes)?;
-    let frame_index = eng.tracker.as_ref().map(|t| t.frame_index).unwrap_or(0);
+    eng.encode_image_bytes(&img_bytes)?;
     let orig_size = eng.orig_size;
+    let model = eng
+        .model
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "model not loaded".into()))?;
+    let fpn_feats = eng
+        .cached_fpn_feats
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "image not encoded".into()))?;
+
+    let mut track_mgr = state.track_sessions.lock().await;
+    let tracker = track_mgr.get_mut(&req.session_id)?;
+    let res = tracker.propagate_frame(model, fpn_feats)?;
+    let frame_index = tracker.frame_index;
 
     let mut detections = Vec::with_capacity(res.detections.len());
     for det in &res.detections {
@@ -434,18 +494,34 @@ async fn track_propagate(
     }
 
     Ok(Json(PropagateResponse {
+        session_id: req.session_id,
         frame_index,
         detections,
         latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }))
 }
 
-async fn track_reset(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let mut eng = state.engine.lock().await;
-    if let Some(t) = eng.tracker.as_mut() {
-        t.reset();
-    }
-    Json(serde_json::json!({ "status": "reset" }))
+async fn track_reset(
+    State(state): State<AppState>,
+    body: Option<Json<TrackResetRequest>>,
+) -> Json<serde_json::Value> {
+    let session_id = body
+        .map(|Json(r)| r.session_id)
+        .unwrap_or_else(default_session_id);
+    let removed = state.track_sessions.lock().await.remove_session(&session_id);
+    Json(serde_json::json!({
+        "status": "reset",
+        "session_id": session_id,
+        "removed": removed,
+    }))
+}
+
+async fn track_delete_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Json<serde_json::Value> {
+    let removed = state.track_sessions.lock().await.remove_session(&session_id);
+    Json(serde_json::json!({ "session_id": session_id, "removed": removed }))
 }
 
 async fn slic_segment(Json(req): Json<SlicRequest>) -> Result<Json<SlicResponse>, ApiError> {
@@ -812,8 +888,10 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let sessions = Arc::new(Mutex::new(AutoLabelSessionManager::new()));
+    let track_sessions = Arc::new(Mutex::new(TrackSessionManager::new()));
     {
         let sessions_bg = Arc::clone(&sessions);
+        let track_sessions_bg = Arc::clone(&track_sessions);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
@@ -821,6 +899,10 @@ async fn main() -> anyhow::Result<()> {
                 let evicted = sessions_bg.lock().await.cleanup_expired(session_ttl);
                 if evicted > 0 {
                     info!(evicted, ttl_secs = session_ttl.as_secs(), "evicted expired autolabel sessions");
+                }
+                let track_evicted = track_sessions_bg.lock().await.cleanup_expired(session_ttl);
+                if track_evicted > 0 {
+                    info!(evicted = track_evicted, ttl_secs = session_ttl.as_secs(), "evicted expired tracker sessions");
                 }
             }
         });
@@ -831,6 +913,7 @@ async fn main() -> anyhow::Result<()> {
         osnet: Arc::new(osnet),
         dinov3,
         sessions,
+        track_sessions,
     };
 
     let app = Router::new()
@@ -839,6 +922,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/track/init", post(track_init))
         .route("/track/propagate", post(track_propagate))
         .route("/track/reset", post(track_reset))
+        .route("/track/session/{session_id}", delete(track_delete_session))
         .route("/slic", post(slic_segment))
         .route("/find_similar", post(find_similar))
         .route("/reid/extract", post(reid_extract))

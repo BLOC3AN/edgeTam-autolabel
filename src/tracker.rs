@@ -1,12 +1,145 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use candle_core::Tensor;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::error::{EdgeTamError, Result};
 use crate::model::mask_decoder::SamDecoderOutput;
 use crate::model::EdgeTamModel;
 use crate::types::{BoundingBox, Detection, Mask, Point, PvsParams, SegmentationResult, VisualTrackParams};
+
+/// Coordinate space of input prompts passed to `/track/init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackCoordSpace {
+    /// Coordinates already in EdgeTAM model input space (`img_size × img_size`, e.g. `1024×1024`).
+    Model,
+    /// Coordinates in original image pixel space (`orig_w × orig_h`, e.g. `1920×1080`).
+    ImagePx,
+}
+
+impl Default for TrackCoordSpace {
+    fn default() -> Self {
+        Self::Model
+    }
+}
+
+/// Rescale `PvsParams` from `coord_space` into EdgeTAM model input space (`img_size × img_size`).
+pub fn scale_pvs_params(
+    pvs: &PvsParams,
+    coord_space: TrackCoordSpace,
+    orig_size: (u32, u32),
+    img_size: usize,
+) -> PvsParams {
+    match coord_space {
+        TrackCoordSpace::Model => pvs.clone(),
+        TrackCoordSpace::ImagePx => {
+            let (ow, oh) = orig_size;
+            if ow == 0 || oh == 0 || img_size == 0 {
+                return pvs.clone();
+            }
+            let sx = img_size as f32 / ow as f32;
+            let sy = img_size as f32 / oh as f32;
+            PvsParams {
+                pos_points: pvs
+                    .pos_points
+                    .iter()
+                    .map(|p| Point {
+                        x: p.x * sx,
+                        y: p.y * sy,
+                    })
+                    .collect(),
+                neg_points: pvs
+                    .neg_points
+                    .iter()
+                    .map(|p| Point {
+                        x: p.x * sx,
+                        y: p.y * sy,
+                    })
+                    .collect(),
+                bbox: pvs.bbox.map(|b| BoundingBox {
+                    x0: b.x0 * sx,
+                    y0: b.y0 * sy,
+                    x1: b.x1 * sx,
+                    y1: b.y1 * sy,
+                }),
+                multimask: pvs.multimask,
+            }
+        }
+    }
+}
+
+/// Isolated per-session tracker state with TTL tracking.
+#[derive(Debug)]
+pub struct TrackSession {
+    pub last_used: Instant,
+    pub tracker: VisualTracker,
+}
+
+impl TrackSession {
+    pub fn new(params: VisualTrackParams) -> Self {
+        Self {
+            last_used: Instant::now(),
+            tracker: VisualTracker::new(params),
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.last_used = Instant::now();
+    }
+}
+
+/// Multi-session visual tracker manager with TTL expiration (isolated by `session_id`).
+#[derive(Debug, Default)]
+pub struct TrackSessionManager {
+    pub sessions: HashMap<String, TrackSession>,
+}
+
+impl TrackSessionManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: HashMap::new(),
+        }
+    }
+
+    /// Initialize (or replace) a tracker session for `session_id`.
+    pub fn init_session(
+        &mut self,
+        session_id: &str,
+        params: VisualTrackParams,
+    ) -> &mut VisualTracker {
+        let sess = TrackSession::new(params);
+        self.sessions.insert(session_id.to_string(), sess);
+        &mut self.sessions.get_mut(session_id).unwrap().tracker
+    }
+
+    /// Retrieve a mutable reference to an existing tracker session and refresh its TTL.
+    pub fn get_mut(&mut self, session_id: &str) -> Result<&mut VisualTracker> {
+        let sess = self.sessions.get_mut(session_id).ok_or_else(|| {
+            EdgeTamError::InvalidState(format!(
+                "tracker session '{session_id}' not found — call /track/init first"
+            ))
+        })?;
+        sess.touch();
+        Ok(&mut sess.tracker)
+    }
+
+    /// Remove a tracker session by `session_id`.
+    pub fn remove_session(&mut self, session_id: &str) -> bool {
+        self.sessions.remove(session_id).is_some()
+    }
+
+    /// Evict tracker sessions idle longer than `ttl`.
+    pub fn cleanup_expired(&mut self, ttl: Duration) -> usize {
+        let now = Instant::now();
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|_, s| now.saturating_duration_since(s.last_used) <= ttl);
+        before - self.sessions.len()
+    }
+}
 
 /// Single memory bank entry for a tracked object instance.
 #[derive(Debug, Clone)]
@@ -29,6 +162,21 @@ pub struct Masklet {
     pub last_centroid: Option<(f32, f32)>,
     pub last_iou: f32,
     pub frames_since_seen: usize,
+}
+
+impl Masklet {
+    /// Use full EdgeTAM Memory Attention (`mem_attn`) instead of spatially anchored Box+Centroid
+    /// PVS whenever the object is recovering from occlusion (`frames_since_seen > 0`) or its last
+    /// bounding box has collapsed.
+    pub fn should_use_memory_attention(&self) -> bool {
+        let bw = self.last_bbox.x1 - self.last_bbox.x0;
+        let bh = self.last_bbox.y1 - self.last_bbox.y0;
+        self.frames_since_seen > 0
+            || bw <= 1.0
+            || bh <= 1.0
+            || self.last_mask_w == 0
+            || self.last_mask_h == 0
+    }
 }
 
 /// Visual-only multi-frame tracker maintaining masklets and memory banks.
@@ -127,11 +275,9 @@ impl VisualTracker {
         let mut detections = Vec::with_capacity(self.masklets.len());
 
         for masklet in &mut self.masklets {
-            let bw_m = masklet.last_bbox.x1 - masklet.last_bbox.x0;
-            let bh_m = masklet.last_bbox.y1 - masklet.last_bbox.y0;
-            let dec_out = if bw_m > 1.0 && bh_m > 1.0 && masklet.last_mask_w > 0 && masklet.last_mask_h > 0 {
+            let dec_out = if !masklet.should_use_memory_attention() {
                 // Box + Centroid PVS Propagation: fast, spatially anchored, immune to cross-instance
-                // drift when multiple identical objects (e.g., 3 sheep) appear in the same frame.
+                // drift when multiple identical objects appear in the same frame.
                 let sx = img_sz / masklet.last_mask_w as f32;
                 let sy = img_sz / masklet.last_mask_h as f32;
                 let x0 = masklet.last_bbox.x0 * sx;
@@ -161,6 +307,11 @@ impl VisualTracker {
                 };
                 model.segment_pvs(fpn_feats, &pvs)?
             } else {
+                debug!(
+                    instance_id = masklet.instance_id,
+                    frames_since_seen = masklet.frames_since_seen,
+                    "using memory attention fallback for occlusion recovery"
+                );
                 let (prompt, prompt_pos, num_ptrs) = build_memory_prompt(model, masklet)?;
                 let conditioned = model.mem_attn.forward(
                     pix_feat,
@@ -475,5 +626,96 @@ fn remove_small_components(
                 mask[idx] = fill_val;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scale_pvs_params_image_px_vs_model() {
+        let raw = PvsParams {
+            pos_points: vec![Point { x: 960.0, y: 540.0 }],
+            neg_points: vec![Point { x: 192.0, y: 108.0 }],
+            bbox: Some(BoundingBox {
+                x0: 480.0,
+                y0: 270.0,
+                x1: 960.0,
+                y1: 540.0,
+            }),
+            multimask: true,
+        };
+
+        let model_unchanged = scale_pvs_params(&raw, TrackCoordSpace::Model, (1920, 1080), 1024);
+        assert!((model_unchanged.pos_points[0].x - 960.0).abs() < 1e-4);
+        assert!((model_unchanged.bbox.unwrap().x0 - 480.0).abs() < 1e-4);
+
+        let scaled = scale_pvs_params(&raw, TrackCoordSpace::ImagePx, (1920, 1080), 1024);
+        assert!((scaled.pos_points[0].x - 512.0).abs() < 1e-3);
+        assert!((scaled.pos_points[0].y - 512.0).abs() < 1e-3);
+        assert!((scaled.neg_points[0].x - 102.4).abs() < 1e-2);
+        assert!((scaled.neg_points[0].y - 102.4).abs() < 1e-2);
+        let b = scaled.bbox.unwrap();
+        assert!((b.x0 - 256.0).abs() < 1e-3);
+        assert!((b.y0 - 256.0).abs() < 1e-3);
+        assert!((b.x1 - 512.0).abs() < 1e-3);
+        assert!((b.y1 - 512.0).abs() < 1e-3);
+        assert!(scaled.multimask);
+    }
+
+    #[test]
+    fn test_masklet_memory_attention_fallback_on_occlusion() {
+        let mut masklet = Masklet {
+            instance_id: 1,
+            cond_slots: Vec::new(),
+            non_cond_slots: VecDeque::new(),
+            last_bbox: BoundingBox {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 60.0,
+                y1: 80.0,
+            },
+            last_mask_w: 256,
+            last_mask_h: 256,
+            last_centroid: Some((40.0, 50.0)),
+            last_iou: 0.85,
+            frames_since_seen: 0,
+        };
+        assert!(!masklet.should_use_memory_attention());
+
+        // Occluded on previous frame -> must fall back to memory attention
+        masklet.frames_since_seen = 1;
+        assert!(masklet.should_use_memory_attention());
+
+        // Recovered -> resumes fast Box+Centroid PVS
+        masklet.frames_since_seen = 0;
+        assert!(!masklet.should_use_memory_attention());
+
+        // Collapsed bbox -> must fall back to memory attention
+        masklet.last_bbox = BoundingBox::default();
+        assert!(masklet.should_use_memory_attention());
+    }
+
+    #[test]
+    fn test_track_session_manager_isolation_and_reset() {
+        let mut mgr = TrackSessionManager::new();
+        {
+            let t1 = mgr.init_session("job-a", VisualTrackParams::default());
+            t1.frame_index = 5;
+        }
+        {
+            let t2 = mgr.init_session("job-b", VisualTrackParams::default());
+            t2.frame_index = 12;
+        }
+
+        assert_eq!(mgr.get_mut("job-a").unwrap().frame_index, 5);
+        assert_eq!(mgr.get_mut("job-b").unwrap().frame_index, 12);
+        assert!(mgr.get_mut("missing").is_err());
+
+        assert!(mgr.remove_session("job-a"));
+        assert!(!mgr.remove_session("job-a"));
+        assert!(mgr.get_mut("job-a").is_err());
+        assert_eq!(mgr.get_mut("job-b").unwrap().frame_index, 12);
     }
 }

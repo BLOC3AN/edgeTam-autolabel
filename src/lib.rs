@@ -24,7 +24,9 @@ pub use error::{EdgeTamError, Result};
 pub use osnet::{MaskCropper, OsNetInt8, QuantizedConv2d};
 pub use similar::{FindSimilarParams, SimilarCandidate, SimilarFinder};
 pub use slic::{SlicParams, SlicResult, SlicSegmenter};
-pub use tracker::VisualTracker;
+pub use tracker::{
+    scale_pvs_params, TrackCoordSpace, TrackSession, TrackSessionManager, VisualTracker,
+};
 pub use types::{
     BoundingBox, Detection, Mask, Point, PvsParams, SegmentationResult, VisualTrackParams,
 };
