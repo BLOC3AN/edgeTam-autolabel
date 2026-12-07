@@ -16,9 +16,10 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use edgetam::{
-    AutoLabelParams, AutoLabelSessionManager, BoundingBox, Detection, DinoV3VitS16, EdgeTamConfig,
-    EdgeTamEngine, EnrollExemplar, FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams,
-    SlicParams, SlicSegmenter, VisualTrackParams,
+    AutoLabelParams, AutoLabelParamsOverride, AutoLabelPreset, AutoLabelSessionManager,
+    BoundingBox, Detection, DinoV3VitS16, EdgeTamConfig, EdgeTamEngine, EnrollExemplar,
+    FindSimilarParams, MaskCropper, OsNetInt8, Point, PvsParams, SlicParams, SlicSegmenter,
+    VisualTrackParams,
 };
 
 #[derive(Clone)]
@@ -69,7 +70,13 @@ struct SegmentRequest {
 
 #[derive(Serialize)]
 struct DetectionDto {
+    /// Bounding box in mask grid coordinates (`mask_width × mask_height`) for backward compatibility.
     bbox: BoundingBox,
+    /// Bounding box rescaled into original image pixel coordinates (`image_width × image_height`).
+    bbox_px: BoundingBox,
+    image_width: u32,
+    image_height: u32,
+    coord_space: &'static str,
     score: f32,
     iou_score: f32,
     instance_id: Option<usize>,
@@ -212,6 +219,11 @@ struct AutoLabelEnrollRequest {
     #[serde(default)]
     neg_points: Vec<Point>,
     params: Option<AutoLabelParams>,
+    /// Optional named preset (`"default"` | `"occlusion"`).
+    preset: Option<AutoLabelPreset>,
+    /// When `true`, appends new exemplars to existing `object_id` galleries (multi-shot).
+    #[serde(default)]
+    append: bool,
 }
 
 #[derive(Serialize)]
@@ -236,6 +248,10 @@ struct AutoLabelPredictRequest {
     image_base64: String,
     /// Optional subset of object_ids to predict; if omitted, predicts all enrolled objects in session.
     object_ids: Option<Vec<usize>>,
+    /// Optional per-request named preset (`"default"` | `"occlusion"`).
+    preset: Option<AutoLabelPreset>,
+    /// Optional partial parameter overrides for this prediction call.
+    params: Option<AutoLabelParamsOverride>,
 }
 
 #[derive(Serialize)]
@@ -265,9 +281,17 @@ fn encode_mask_png_base64(det: &Detection) -> Result<String, ApiError> {
     Ok(B64.encode(buf.into_inner()))
 }
 
-fn to_dto(det: &Detection) -> Result<DetectionDto, ApiError> {
+fn to_dto(det: &Detection, orig_size: Option<(u32, u32)>) -> Result<DetectionDto, ApiError> {
+    let (image_width, image_height, bbox_px) = match orig_size {
+        Some((ow, oh)) if ow > 0 && oh > 0 => (ow, oh, det.bbox_px(ow, oh)),
+        _ => (det.mask.width, det.mask.height, det.bbox),
+    };
     Ok(DetectionDto {
         bbox: det.bbox,
+        bbox_px,
+        image_width,
+        image_height,
+        coord_space: "image_px",
         score: det.score,
         iou_score: det.iou_score,
         instance_id: det.instance_id,
@@ -311,10 +335,11 @@ async fn segment(
     let mut eng = state.engine.lock().await;
     eng.encode_image_bytes(&img_bytes)?;
     let res = eng.segment_pvs(&pvs)?;
+    let orig_size = eng.orig_size;
 
     let mut detections = Vec::with_capacity(res.detections.len());
     for det in &res.detections {
-        detections.push(to_dto(det)?);
+        detections.push(to_dto(det, orig_size)?);
     }
 
     Ok(Json(SegmentResponse {
@@ -333,6 +358,7 @@ async fn track_init(
     let mut eng = state.engine.lock().await;
     eng.init_tracker(VisualTrackParams::default());
     eng.encode_image_bytes(&img_bytes)?;
+    let orig_size = eng.orig_size;
 
     let mut detections = Vec::new();
     if !req.exemplars.is_empty() {
@@ -351,7 +377,7 @@ async fn track_init(
             }
             det.instance_id = Some(item.object_id);
             det.mask.instance_id = Some(item.object_id);
-            detections.push(to_dto(&det)?);
+            detections.push(to_dto(&det, orig_size)?);
         }
     } else {
         let pvs = PvsParams {
@@ -361,7 +387,7 @@ async fn track_init(
             multimask: req.multimask,
         };
         let det = eng.tracker_add_instance(&pvs)?;
-        detections.push(to_dto(&det)?);
+        detections.push(to_dto(&det, orig_size)?);
     }
 
     Ok(Json(SegmentResponse {
@@ -380,10 +406,11 @@ async fn track_propagate(
     let mut eng = state.engine.lock().await;
     let res = eng.propagate_frame_bytes(&img_bytes)?;
     let frame_index = eng.tracker.as_ref().map(|t| t.frame_index).unwrap_or(0);
+    let orig_size = eng.orig_size;
 
     let mut detections = Vec::with_capacity(res.detections.len());
     for det in &res.detections {
-        detections.push(to_dto(det)?);
+        detections.push(to_dto(det, orig_size)?);
     }
 
     Ok(Json(PropagateResponse {
@@ -449,11 +476,12 @@ async fn find_similar(
         eng.encode_image_bytes(&bytes)?;
     }
     let items = eng.find_similar(&params)?;
+    let orig_size = eng.orig_size;
 
     let mut proposals = Vec::with_capacity(items.len());
     for (det, cosine_score) in items {
         proposals.push(SimilarProposalDto {
-            detection: to_dto(&det)?,
+            detection: to_dto(&det, orig_size)?,
             cosine_score,
         });
     }
@@ -563,6 +591,7 @@ async fn autolabel_enroll(
         }
     }
 
+    let orig_size = Some((dyn_img.width(), dyn_img.height()));
     let eng = state.engine.lock().await;
     let mut mgr = state.sessions.lock().await;
     let enrolled_raw = mgr.enroll_batch(
@@ -573,16 +602,21 @@ async fn autolabel_enroll(
         &dyn_img,
         &items,
         req.params,
+        req.preset,
+        req.append,
     )?;
 
     let mut enrolled = Vec::with_capacity(enrolled_raw.len());
     for (object_id, det) in &enrolled_raw {
         enrolled.push(EnrolledObjectDto {
             object_id: *object_id,
-            detection: to_dto(det)?,
+            detection: to_dto(det, orig_size)?,
         });
     }
-    let exemplar_detection = enrolled_raw.first().map(|(_, d)| to_dto(d)).transpose()?;
+    let exemplar_detection = enrolled_raw
+        .first()
+        .map(|(_, d)| to_dto(d, orig_size))
+        .transpose()?;
 
     Ok(Json(AutoLabelEnrollResponse {
         session_id: req.session_id,
@@ -601,6 +635,7 @@ async fn autolabel_predict(
     let dyn_img = image::load_from_memory(&img_bytes)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid image: {e}")))?;
 
+    let orig_size = Some((dyn_img.width(), dyn_img.height()));
     let eng = state.engine.lock().await;
     let mut mgr = state.sessions.lock().await;
     let items = mgr.predict_session(
@@ -610,13 +645,15 @@ async fn autolabel_predict(
         state.dinov3.as_deref(),
         &dyn_img,
         req.object_ids.as_deref(),
+        req.preset,
+        req.params.as_ref(),
     )?;
 
     let mut matches = Vec::with_capacity(items.len());
     for m in items {
         matches.push(AutoLabelMatchDto {
             object_id: m.object_id,
-            detection: to_dto(&m.detection)?,
+            detection: to_dto(&m.detection, orig_size)?,
             s_fpn: m.s_fpn,
             s_bg: m.s_bg,
             s_reid: m.s_reid,

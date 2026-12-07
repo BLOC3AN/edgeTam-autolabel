@@ -37,6 +37,26 @@ pub struct Detection {
     pub mask: Mask,
 }
 
+impl Detection {
+    /// Rescale `self.bbox` from mask space (`mask.width × mask.height`) into original image
+    /// pixel coordinates (`orig_w × orig_h`), clamped to image bounds.
+    pub fn bbox_px(&self, orig_w: u32, orig_h: u32) -> BoundingBox {
+        if self.mask.width == 0 || self.mask.height == 0 || orig_w == 0 || orig_h == 0 {
+            return BoundingBox::default();
+        }
+        let sx = orig_w as f32 / self.mask.width as f32;
+        let sy = orig_h as f32 / self.mask.height as f32;
+        let max_w = orig_w as f32;
+        let max_h = orig_h as f32;
+        BoundingBox {
+            x0: (self.bbox.x0 * sx).clamp(0.0, max_w),
+            y0: (self.bbox.y0 * sy).clamp(0.0, max_h),
+            x1: (self.bbox.x1 * sx).clamp(0.0, max_w),
+            y1: (self.bbox.y1 * sy).clamp(0.0, max_h),
+        }
+    }
+}
+
 /// Output of PVS segmentation or frame propagation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SegmentationResult {

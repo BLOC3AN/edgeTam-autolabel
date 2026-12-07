@@ -94,6 +94,127 @@ impl Default for AutoLabelParams {
     }
 }
 
+/// Named parameter presets for common inference regimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoLabelPreset {
+    Default,
+    Occlusion,
+}
+
+/// Optional partial overrides for `AutoLabelParams` (applied per-request without mutating session state).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoLabelParamsOverride {
+    pub l2_min_fpn_cosine: Option<f32>,
+    pub l2_min_reid_cosine: Option<f32>,
+    pub l2_accept_threshold: Option<f32>,
+    pub l2_relative_margin: Option<f32>,
+    pub l2_min_fg_bg_margin: Option<f32>,
+    pub min_iou_score: Option<f32>,
+    pub min_obj_score: Option<f32>,
+    pub nms_iou_threshold: Option<f32>,
+    pub w_fpn: Option<f32>,
+    pub w_reid: Option<f32>,
+    pub w_scale: Option<f32>,
+    pub sahi_auto: Option<bool>,
+    pub sahi_force: Option<bool>,
+    pub sahi_grid: Option<usize>,
+}
+
+impl AutoLabelParams {
+    /// Construct parameters initialized for the given preset.
+    pub fn from_preset(preset: AutoLabelPreset) -> Self {
+        let mut params = Self::default();
+        params.apply_preset(preset);
+        params
+    }
+
+    /// Apply a named preset in-place.
+    pub fn apply_preset(&mut self, preset: AutoLabelPreset) {
+        match preset {
+            AutoLabelPreset::Default => {
+                let d = Self::default();
+                self.l2_relative_margin = d.l2_relative_margin;
+                self.l2_min_reid_cosine = d.l2_min_reid_cosine;
+                self.l2_accept_threshold = d.l2_accept_threshold;
+                self.w_fpn = d.w_fpn;
+                self.w_reid = d.w_reid;
+                self.w_scale = d.w_scale;
+            }
+            AutoLabelPreset::Occlusion => {
+                self.l2_relative_margin = 0.25;
+                self.l2_min_reid_cosine = 0.42;
+                self.l2_accept_threshold = 0.58;
+                self.w_fpn = 0.55;
+                self.w_reid = 0.35;
+                self.w_scale = 0.10;
+            }
+        }
+    }
+
+    /// Apply any explicitly set fields from `ov` in-place.
+    pub fn apply_override(&mut self, ov: &AutoLabelParamsOverride) {
+        if let Some(v) = ov.l2_min_fpn_cosine {
+            self.l2_min_fpn_cosine = v;
+        }
+        if let Some(v) = ov.l2_min_reid_cosine {
+            self.l2_min_reid_cosine = v;
+        }
+        if let Some(v) = ov.l2_accept_threshold {
+            self.l2_accept_threshold = v;
+        }
+        if let Some(v) = ov.l2_relative_margin {
+            self.l2_relative_margin = v;
+        }
+        if let Some(v) = ov.l2_min_fg_bg_margin {
+            self.l2_min_fg_bg_margin = v;
+        }
+        if let Some(v) = ov.min_iou_score {
+            self.min_iou_score = v;
+        }
+        if let Some(v) = ov.min_obj_score {
+            self.min_obj_score = v;
+        }
+        if let Some(v) = ov.nms_iou_threshold {
+            self.nms_iou_threshold = v;
+        }
+        if let Some(v) = ov.w_fpn {
+            self.w_fpn = v;
+        }
+        if let Some(v) = ov.w_reid {
+            self.w_reid = v;
+        }
+        if let Some(v) = ov.w_scale {
+            self.w_scale = v;
+        }
+        if let Some(v) = ov.sahi_auto {
+            self.sahi_auto = v;
+        }
+        if let Some(v) = ov.sahi_force {
+            self.sahi_force = v;
+        }
+        if let Some(v) = ov.sahi_grid {
+            self.sahi_grid = v;
+        }
+    }
+
+    /// Return an effective copy of `self` with optional `preset` and `override` applied.
+    pub fn resolve_effective(
+        &self,
+        preset: Option<AutoLabelPreset>,
+        ov: Option<&AutoLabelParamsOverride>,
+    ) -> Self {
+        let mut eff = self.clone();
+        if let Some(p) = preset {
+            eff.apply_preset(p);
+        }
+        if let Some(o) = ov {
+            eff.apply_override(o);
+        }
+        eff
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EnrollExemplar {
     pub object_id: usize,
@@ -534,11 +655,13 @@ impl OneShotAutoLabeler {
             exemplar_box_px,
             &[],
             &[],
+            false,
         )
     }
 
     /// Enroll 1 exemplar using pre-encoded `fpn_feats` and `dense_feat` (DINOv3 patch map or `fpn_feats[2]`),
     /// optionally guided by pixel-space `pos_points_px` (keep) and `neg_points_px` (exclude & add to bg bank).
+    /// When `append` is `true`, keeps previously enrolled exemplars in `self.gallery` (multi-shot).
     pub fn enroll_with_feats(
         &mut self,
         model: &crate::model::EdgeTamModel,
@@ -549,6 +672,7 @@ impl OneShotAutoLabeler {
         exemplar_box_px: BoundingBox,
         pos_points_px: &[Point],
         neg_points_px: &[Point],
+        append: bool,
     ) -> Result<Detection> {
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let img_sz = model.hparams.img_size as f32;
@@ -577,18 +701,13 @@ impl OneShotAutoLabeler {
             pos_points,
             neg_points,
             bbox: Some(box_model),
-            multimask: false,
+            multimask: true,
         };
         let dec_out = model.segment_pvs(&fpn_feats, &pvs)?;
         let (det, _) = Self::select_mask_for_box(&dec_out, &exemplar_box_px, iw, ih)?;
 
         // Use the tight mask bbox in pixel coordinates for clean OSNet crop & geometry profile
-        let tight_px = BoundingBox {
-            x0: det.bbox.x0 * iw / det.mask.width as f32,
-            y0: det.bbox.y0 * ih / det.mask.height as f32,
-            x1: det.bbox.x1 * iw / det.mask.width as f32,
-            y1: det.bbox.y1 * ih / det.mask.height as f32,
-        };
+        let tight_px = det.bbox_px(dyn_img.width(), dyn_img.height());
 
         let (nr, d, h, w) = Self::normalized_fpn_grid(dense_feat)?;
         let norm_box = BoundingBox {
@@ -656,10 +775,13 @@ impl OneShotAutoLabeler {
             area_norm,
             ref_w_px,
             ref_h_px,
+            append,
             "enrolled exemplar with background prototype bank"
         );
 
-        self.gallery.clear();
+        if !append {
+            self.gallery.clear();
+        }
         self.gallery.push(ExemplarSignature {
             proto_fpn,
             bg_protos,
@@ -671,8 +793,103 @@ impl OneShotAutoLabeler {
             ref_h_px,
         });
 
-        info!(iou = det.iou_score, w_norm, h_norm, "enrolled ref exemplar signature");
+        info!(
+            iou = det.iou_score,
+            w_norm,
+            h_norm,
+            append,
+            gallery_len = self.gallery.len(),
+            "enrolled ref exemplar signature"
+        );
         Ok(det)
+    }
+
+    /// Compute effective gallery geometry `(mean_w, mean_h, mean_area, min_area, max_area)`
+    /// scaled to the current image/tile coordinate space.
+    pub fn gallery_geometry(&self, scale_to_tile: (f32, f32)) -> (f32, f32, f32, f32, f32) {
+        if self.gallery.is_empty() {
+            return (0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let n = self.gallery.len() as f32;
+        let (sx, sy) = scale_to_tile;
+        let mut sum_w = 0.0f32;
+        let mut sum_h = 0.0f32;
+        let mut sum_area = 0.0f32;
+        let mut min_area = f32::INFINITY;
+        let mut max_area = 0.0f32;
+        for sig in &self.gallery {
+            let w = (sig.w_norm * sx).min(1.0);
+            let h = (sig.h_norm * sy).min(1.0);
+            let area = (sig.area_norm * sx * sy).min(1.0);
+            sum_w += w;
+            sum_h += h;
+            sum_area += area;
+            min_area = min_area.min(area);
+            max_area = max_area.max(area);
+        }
+        (sum_w / n, sum_h / n, sum_area / n, min_area, max_area)
+    }
+
+    /// Score an L2-normalized FPN/DINOv3 feature vector against all enrolled exemplars in `self.gallery`.
+    /// Returns `(best_s_fpn, matched_s_bg, has_bg)` for the best-matching exemplar.
+    pub fn score_fpn_gallery(&self, vec: &[f32]) -> (f32, f32, bool) {
+        let mut best_fpn = f32::NEG_INFINITY;
+        let mut best_bg = 0.0f32;
+        let mut best_has_bg = false;
+        for sig in &self.gallery {
+            let s_fg = Self::cosine(vec, &sig.proto_fpn);
+            if s_fg > best_fpn {
+                best_fpn = s_fg;
+                best_has_bg = !sig.bg_protos.is_empty();
+                best_bg = if best_has_bg {
+                    Self::max_bg_cosine(vec, &sig.bg_protos)
+                } else {
+                    0.0
+                };
+            }
+        }
+        if best_fpn.is_infinite() {
+            (0.0, 0.0, false)
+        } else {
+            (best_fpn, best_bg, best_has_bg)
+        }
+    }
+
+    /// Maximum OSNet ReID cosine similarity across all enrolled exemplars in `self.gallery`.
+    pub fn score_reid_gallery(&self, vec: &[f32]) -> f32 {
+        self.gallery
+            .iter()
+            .map(|sig| Self::cosine(vec, &sig.proto_reid))
+            .fold(f32::NEG_INFINITY, f32::max)
+            .max(-1.0)
+    }
+
+    /// Maximum log-scale consistency score across all enrolled exemplars in `self.gallery`.
+    pub fn score_scale_gallery(&self, det_area_norm: f32, scale_to_tile: (f32, f32)) -> f32 {
+        let (sx, sy) = scale_to_tile;
+        self.gallery
+            .iter()
+            .map(|sig| {
+                let eff_area = (sig.area_norm * sx * sy).min(1.0).max(1e-6);
+                let ratio = (det_area_norm / eff_area).max(1e-6);
+                (-ratio.ln().abs()).exp()
+            })
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Returns true if this object requires Adaptive SAHI tiling given `feat_grid` and effective `params`.
+    pub fn needs_sahi(&self, feat_grid: f32, params: &AutoLabelParams) -> bool {
+        if params.sahi_force {
+            return true;
+        }
+        if !params.sahi_auto {
+            return false;
+        }
+        self.gallery.iter().any(|sig| {
+            let cells_w = sig.w_norm * feat_grid;
+            let cells_h = sig.h_norm * feat_grid;
+            cells_w < 5.0 || cells_h < 5.0
+        })
     }
 
     /// 2-Layer Cascade prediction:
@@ -1006,44 +1223,72 @@ impl OneShotAutoLabeler {
         object_id: usize,
         scale_to_tile: (f32, f32),
     ) -> Result<Vec<AutoLabelMatch>> {
+        self.predict_with_feats_scaled_params(
+            model,
+            osnet,
+            dyn_img,
+            fpn_feats,
+            dense_feat,
+            object_id,
+            scale_to_tile,
+            &self.params,
+        )
+    }
+
+    /// Predict matching objects using explicit effective `params` (e.g. per-request preset/override)
+    /// and multi-shot max similarity across all signatures in `self.gallery`.
+    pub fn predict_with_feats_scaled_params(
+        &self,
+        model: &crate::model::EdgeTamModel,
+        osnet: &OsNetInt8,
+        dyn_img: &DynamicImage,
+        fpn_feats: &[Tensor],
+        dense_feat: &Tensor,
+        object_id: usize,
+        scale_to_tile: (f32, f32),
+        params: &AutoLabelParams,
+    ) -> Result<Vec<AutoLabelMatch>> {
         if self.gallery.is_empty() {
             return Err(EdgeTamError::InvalidState(
                 "autolabel gallery is empty — call /autolabel/enroll first".into(),
             ));
         }
 
-        let ref_sig = &self.gallery[0];
         let (iw, ih) = (dyn_img.width() as f32, dyn_img.height() as f32);
         let img_sz = model.hparams.img_size as f32;
-        let eff_w_norm = (ref_sig.w_norm * scale_to_tile.0).min(1.0);
-        let eff_h_norm = (ref_sig.h_norm * scale_to_tile.1).min(1.0);
-        let eff_area_norm = (ref_sig.area_norm * scale_to_tile.0 * scale_to_tile.1).min(1.0);
+        let (eff_w_norm, eff_h_norm, eff_area_norm, min_eff_area, max_eff_area) =
+            self.gallery_geometry(scale_to_tile);
 
         let (nr, d, h, w) = Self::normalized_fpn_grid(dense_feat)?;
         let wh = w * h;
 
-        // ── LAYER 1: Contrastive foreground-vs-background candidate discovery ──
-        let has_bg = !ref_sig.bg_protos.is_empty();
+        // ── LAYER 1: Multi-shot contrastive foreground-vs-background candidate discovery ──
         let mut heat = vec![0.0f32; wh];
         let mut hmax = 0.0f32;
         for idx in 0..wh {
             let off = idx * d;
             let cell = &nr[off..off + d];
-            let s_fg = Self::cosine(cell, &ref_sig.proto_fpn);
-            let val = if has_bg {
-                let s_bg = Self::max_bg_cosine(cell, &ref_sig.bg_protos);
-                let margin = s_fg - s_bg;
-                if margin < self.params.l1_min_fg_bg_margin {
-                    0.0
+            let mut best_val = 0.0f32;
+            for sig in &self.gallery {
+                let s_fg = Self::cosine(cell, &sig.proto_fpn);
+                let val = if !sig.bg_protos.is_empty() {
+                    let s_bg = Self::max_bg_cosine(cell, &sig.bg_protos);
+                    let margin = s_fg - s_bg;
+                    if margin < params.l1_min_fg_bg_margin {
+                        0.0
+                    } else {
+                        s_fg * (0.5 + 0.5 * margin.clamp(0.0, 1.0))
+                    }
                 } else {
-                    s_fg * (0.5 + 0.5 * margin.clamp(0.0, 1.0))
+                    s_fg
+                };
+                if val > best_val {
+                    best_val = val;
                 }
-            } else {
-                s_fg
-            };
-            heat[idx] = val;
-            if val > hmax {
-                hmax = val;
+            }
+            heat[idx] = best_val;
+            if best_val > hmax {
+                hmax = best_val;
             }
         }
         if hmax <= 0.0 {
@@ -1056,7 +1301,7 @@ impl OneShotAutoLabeler {
         let min_prop_w = eff_w_norm * iw * 0.85;
         let min_prop_h = eff_h_norm * ih * 0.85;
 
-        let clusters: Vec<Vec<usize>> = if self.params.use_meanshift {
+        let clusters: Vec<Vec<usize>> = if params.use_meanshift {
             Self::bilateral_meanshift_clusters(
                 &nr,
                 &heat,
@@ -1066,14 +1311,14 @@ impl OneShotAutoLabeler {
                 hmax,
                 eff_w_norm,
                 eff_h_norm,
-                self.params.flood_ratio,
+                params.flood_ratio,
                 min_l1_cells,
             )
         } else {
             let rx = ((eff_w_norm * w as f32 * 0.45).round() as isize).max(2);
             let ry = ((eff_h_norm * h as f32 * 0.45).round() as isize).max(2);
             let mut peaks = Vec::new();
-            let peak_thr = self.params.peak_ratio * hmax;
+            let peak_thr = params.peak_ratio * hmax;
             for y in 0..h {
                 for x in 0..w {
                     let idx = y * w + x;
@@ -1116,7 +1361,7 @@ impl OneShotAutoLabeler {
                     cell: id,
                 });
             }
-            let flood_thr = self.params.flood_ratio * hmax;
+            let flood_thr = params.flood_ratio * hmax;
             const DX4: [isize; 4] = [1, -1, 0, 0];
             const DY4: [isize; 4] = [0, 0, 1, -1];
             while let Some(cur) = pq.pop() {
@@ -1173,10 +1418,9 @@ impl OneShotAutoLabeler {
             }
             let s = lsum.iter().map(|&v| v * v).sum::<f32>().sqrt() + 1e-6;
             let layer_vec: Vec<f32> = lsum.iter().map(|&v| v / s).collect();
-            let cos_ref = Self::cosine(&layer_vec, &ref_sig.proto_fpn);
-            let cos_bg = Self::max_bg_cosine(&layer_vec, &ref_sig.bg_protos);
-            if cos_ref < self.params.l1_min_fpn_cosine
-                || (has_bg && (cos_ref - cos_bg) < self.params.l1_min_fg_bg_margin)
+            let (cos_ref, cos_bg, has_bg) = self.score_fpn_gallery(&layer_vec);
+            if cos_ref < params.l1_min_fpn_cosine
+                || (has_bg && (cos_ref - cos_bg) < params.l1_min_fg_bg_margin)
             {
                 continue;
             }
@@ -1200,21 +1444,21 @@ impl OneShotAutoLabeler {
         }
 
         l1_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
-        l1_cands.truncate(self.params.l1_max_candidates);
+        l1_cands.truncate(params.l1_max_candidates);
 
         // SLIC-Guided Boundary Snapping: refine L1 proposals to pixel-accurate superpixel edges.
-        if self.params.slic_guided && !l1_cands.is_empty() {
+        if params.slic_guided && !l1_cands.is_empty() {
             l1_cands = Self::slic_snap_proposals(
                 dyn_img,
                 &heat,
                 w,
                 h,
                 l1_cands,
-                self.params.slic_num_superpixels,
+                params.slic_num_superpixels,
             );
         }
 
-        // ── LAYER 2: Tight-box PVS refinement + strict ref OSNet/FPN verification ──
+        // ── LAYER 2: Tight-box PVS refinement + multi-shot OSNet/FPN verification ──
         let mut verified: Vec<AutoLabelMatch> = Vec::new();
         for (cand_box, _l1_cos) in l1_cands {
             // Pass 1 (coarse PVS from L1 proposal)
@@ -1234,12 +1478,7 @@ impl OneShotAutoLabeler {
             let (det1, centroid1) = Self::select_mask_for_box(&dec1, &cand_box, iw, ih)?;
 
             // Pass 2 (tight-box refinement: tighten box to largest mask component + centroid point)
-            let tight_px1 = BoundingBox {
-                x0: det1.bbox.x0 * iw / det1.mask.width as f32,
-                y0: det1.bbox.y0 * ih / det1.mask.height as f32,
-                x1: det1.bbox.x1 * iw / det1.mask.width as f32,
-                y1: det1.bbox.y1 * ih / det1.mask.height as f32,
-            };
+            let tight_px1 = det1.bbox_px(dyn_img.width(), dyn_img.height());
             let box_m2 = BoundingBox {
                 x0: tight_px1.x0 * img_sz / iw,
                 y0: tight_px1.y0 * img_sz / ih,
@@ -1262,24 +1501,17 @@ impl OneShotAutoLabeler {
             let dec2 = model.segment_pvs(&fpn_feats, &pvs2)?;
             let (det, _) = Self::select_mask_for_box(&dec2, &tight_px1, iw, ih)?;
 
-            if det.iou_score < self.params.min_iou_score
-                || det.mask.obj_score < self.params.min_obj_score
-            {
+            if det.iou_score < params.min_iou_score || det.mask.obj_score < params.min_obj_score {
                 continue;
             }
 
-            let tight_px = BoundingBox {
-                x0: det.bbox.x0 * iw / det.mask.width as f32,
-                y0: det.bbox.y0 * ih / det.mask.height as f32,
-                x1: det.bbox.x1 * iw / det.mask.width as f32,
-                y1: det.bbox.y1 * ih / det.mask.height as f32,
-            };
+            let tight_px = det.bbox_px(dyn_img.width(), dyn_img.height());
             let det_area_norm = ((tight_px.x1 - tight_px.x0).max(0.0)
                 * (tight_px.y1 - tight_px.y0).max(0.0))
                 / (iw * ih);
-            if eff_area_norm > 0.0
-                && (det_area_norm > self.params.l1_max_area_ratio * eff_area_norm
-                    || det_area_norm < self.params.l1_min_area_ratio * eff_area_norm)
+            if max_eff_area > 0.0
+                && (det_area_norm > params.l1_max_area_ratio * max_eff_area
+                    || det_area_norm < params.l1_min_area_ratio * min_eff_area)
             {
                 continue;
             }
@@ -1300,9 +1532,8 @@ impl OneShotAutoLabeler {
                 det.mask.height,
                 Some(&norm_box),
             );
-            let s_fpn = Self::cosine(&cand_fpn, &ref_sig.proto_fpn);
-            let s_bg = Self::max_bg_cosine(&cand_fpn, &ref_sig.bg_protos);
-            if has_bg && (s_fpn - s_bg) < self.params.l2_min_fg_bg_margin {
+            let (s_fpn, s_bg, has_bg) = self.score_fpn_gallery(&cand_fpn);
+            if has_bg && (s_fpn - s_bg) < params.l2_min_fg_bg_margin {
                 debug!(
                     object_id,
                     s_fpn,
@@ -1324,17 +1555,13 @@ impl OneShotAutoLabeler {
                 &osnet.device,
             )?;
             let cand_reid = osnet.forward(&crop_t)?.squeeze(0)?.to_vec1::<f32>()?;
-            let s_reid = Self::cosine(&cand_reid, &ref_sig.proto_reid);
+            let s_reid = self.score_reid_gallery(&cand_reid);
+            let s_scale = self.score_scale_gallery(det_area_norm, scale_to_tile);
+            let s_final = params.w_fpn * s_fpn + params.w_reid * s_reid + params.w_scale * s_scale;
 
-            let scale_ratio = (det_area_norm / eff_area_norm.max(1e-6)).max(1e-6);
-            let s_scale = (-scale_ratio.ln().abs()).exp();
-            let s_final = self.params.w_fpn * s_fpn
-                + self.params.w_reid * s_reid
-                + self.params.w_scale * s_scale;
-
-            if s_fpn >= self.params.l2_min_fpn_cosine
-                && s_reid >= self.params.l2_min_reid_cosine
-                && s_final >= self.params.l2_accept_threshold
+            if s_fpn >= params.l2_min_fpn_cosine
+                && s_reid >= params.l2_min_reid_cosine
+                && s_final >= params.l2_accept_threshold
             {
                 verified.push(AutoLabelMatch {
                     object_id,
@@ -1352,12 +1579,12 @@ impl OneShotAutoLabeler {
         let mut kept: Vec<AutoLabelMatch> = Vec::with_capacity(verified.len());
         let best_score = verified.first().map(|m| m.s_final).unwrap_or(0.0);
         for m in verified {
-            if m.s_final < best_score - self.params.l2_relative_margin {
+            if m.s_final < best_score - params.l2_relative_margin {
                 continue;
             }
             let overlaps = kept.iter().any(|k| {
                 SimilarFinder::box_iou(&k.detection.bbox, &m.detection.bbox)
-                    > self.params.nms_iou_threshold
+                    > params.nms_iou_threshold
             });
             if !overlaps {
                 kept.push(m);
@@ -1367,8 +1594,9 @@ impl OneShotAutoLabeler {
         debug!(
             clusters = n_clusters,
             kept = kept.len(),
+            gallery_len = self.gallery.len(),
             best_score,
-            meanshift = self.params.use_meanshift,
+            meanshift = params.use_meanshift,
             "2-layer autolabel predict complete"
         );
         Ok(kept)
@@ -1422,6 +1650,7 @@ impl AutoLabelSessionManager {
     }
 
     /// Enroll one or more `EnrollExemplar` items on the same image with EdgeTAM + DINOv3.
+    /// When `append` is `true`, keeps existing exemplars in each `object_id`'s gallery (multi-shot).
     pub fn enroll_batch(
         &mut self,
         session_id: &str,
@@ -1431,6 +1660,8 @@ impl AutoLabelSessionManager {
         dyn_img: &DynamicImage,
         exemplars: &[EnrollExemplar],
         params: Option<AutoLabelParams>,
+        preset: Option<AutoLabelPreset>,
+        append: bool,
     ) -> Result<Vec<(usize, Detection)>> {
         if exemplars.is_empty() {
             return Err(EdgeTamError::InvalidState(
@@ -1460,12 +1691,18 @@ impl AutoLabelSessionManager {
         for item in exemplars {
             let obj_id = item.object_id;
             let bbox = item.bbox;
-            let labeler = session
-                .labelers
-                .entry(obj_id)
-                .or_insert_with(|| OneShotAutoLabeler::new(params.clone().unwrap_or_default()));
+            let labeler = session.labelers.entry(obj_id).or_insert_with(|| {
+                let mut p = params.clone().unwrap_or_default();
+                if let Some(pr) = preset {
+                    p.apply_preset(pr);
+                }
+                OneShotAutoLabeler::new(p)
+            });
             if let Some(ref p) = params {
                 labeler.params = p.clone();
+            }
+            if let Some(pr) = preset {
+                labeler.params.apply_preset(pr);
             }
 
             let bw = (bbox.x1 - bbox.x0).max(1.0);
@@ -1533,6 +1770,7 @@ impl AutoLabelSessionManager {
                     tile_h = th,
                     pos_pts = local_pos.len(),
                     neg_pts = local_neg.len(),
+                    append,
                     "using Scale-Matched SAHI Enroll for small exemplar"
                 );
                 let tile_det = labeler.enroll_with_feats(
@@ -1544,10 +1782,11 @@ impl AutoLabelSessionManager {
                     local_box,
                     &local_pos,
                     &local_neg,
+                    append,
                 )?;
 
-                // Normalize stored geometry back to full-image proportions for Adaptive SAHI trigger & scaling
-                if let Some(sig) = labeler.gallery.first_mut() {
+                // Normalize newly enrolled signature geometry back to full-image proportions
+                if let Some(sig) = labeler.gallery.last_mut() {
                     sig.w_norm = sig.ref_w_px / fw;
                     sig.h_norm = sig.ref_h_px / fh;
                     sig.area_norm = sig.w_norm * sig.h_norm;
@@ -1595,6 +1834,7 @@ impl AutoLabelSessionManager {
                     bbox,
                     &item.pos_points,
                     &item.neg_points,
+                    append,
                 )?
             };
 
@@ -1715,9 +1955,42 @@ impl AutoLabelSessionManager {
         m
     }
 
-    /// Predict all (or selected) `object_id`s in `session_id` with a SINGLE EdgeTAM + DINOv3 encode
-    /// (or Adaptive SAHI tiles when small exemplars are detected), then resolve overlaps by keeping
-    /// the higher `s_final`.
+    /// Partition `target_ids` into `(full_ids, sahi_ids, sahi_grid, max_sahi_ref_w_px, max_sahi_ref_h_px)`
+    /// so only small objects (or objects with `sahi_force`) run on SAHI tiles while large objects
+    /// stay on full-frame encoding.
+    pub fn partition_sahi_targets(
+        session: &AutoLabelSession,
+        target_ids: &[usize],
+        feat_grid: f32,
+        preset: Option<AutoLabelPreset>,
+        params_override: Option<&AutoLabelParamsOverride>,
+    ) -> (Vec<usize>, Vec<usize>, usize, f32, f32) {
+        let mut full_ids = Vec::new();
+        let mut sahi_ids = Vec::new();
+        let mut sahi_grid = 2usize;
+        let mut max_ref_w_px = 0.0f32;
+        let mut max_ref_h_px = 0.0f32;
+
+        for &obj_id in target_ids {
+            if let Some(lbl) = session.labelers.get(&obj_id) {
+                let eff_params = lbl.params.resolve_effective(preset, params_override);
+                if lbl.needs_sahi(feat_grid, &eff_params) {
+                    sahi_ids.push(obj_id);
+                    sahi_grid = sahi_grid.max(eff_params.sahi_grid);
+                    for sig in &lbl.gallery {
+                        max_ref_w_px = max_ref_w_px.max(sig.ref_w_px);
+                        max_ref_h_px = max_ref_h_px.max(sig.ref_h_px);
+                    }
+                } else {
+                    full_ids.push(obj_id);
+                }
+            }
+        }
+        (full_ids, sahi_ids, sahi_grid, max_ref_w_px, max_ref_h_px)
+    }
+
+    /// Predict all (or selected) `object_id`s in `session_id`, partitioning per-object between
+    /// full-frame encode and Adaptive SAHI tiles, then resolving overlaps by keeping the higher `s_final`.
     pub fn predict_session(
         &mut self,
         session_id: &str,
@@ -1726,6 +1999,8 @@ impl AutoLabelSessionManager {
         dinov3: Option<&DinoV3VitS16>,
         dyn_img: &DynamicImage,
         object_ids: Option<&[usize]>,
+        preset: Option<AutoLabelPreset>,
+        params_override: Option<&AutoLabelParamsOverride>,
     ) -> Result<Vec<AutoLabelMatch>> {
         let session = self.sessions.get_mut(session_id).ok_or_else(|| {
             EdgeTamError::InvalidState(format!("session '{session_id}' not found — enroll first"))
@@ -1756,31 +2031,14 @@ impl AutoLabelSessionManager {
             }
         };
 
-        // Check if Adaptive SAHI should activate (forced or any exemplar < 5 feature cells wide/tall)
         let feat_grid = (model.hparams.img_size / 16).max(1) as f32;
-        let mut use_sahi = false;
-        let mut sahi_grid = 2usize;
-        let mut max_ref_w_px = 0.0f32;
-        let mut max_ref_h_px = 0.0f32;
-        for &obj_id in &target_ids {
-            if let Some(lbl) = session.labelers.get(&obj_id) {
-                if let Some(sig) = lbl.gallery.first() {
-                    let cells_w = sig.w_norm * feat_grid;
-                    let cells_h = sig.h_norm * feat_grid;
-                    if lbl.params.sahi_force
-                        || (lbl.params.sahi_auto && (cells_w < 5.0 || cells_h < 5.0))
-                    {
-                        use_sahi = true;
-                        sahi_grid = sahi_grid.max(lbl.params.sahi_grid);
-                    }
-                    max_ref_w_px = max_ref_w_px.max(sig.ref_w_px);
-                    max_ref_h_px = max_ref_h_px.max(sig.ref_h_px);
-                }
-            }
-        }
+        let (full_ids, sahi_ids, sahi_grid, max_ref_w_px, max_ref_h_px) =
+            Self::partition_sahi_targets(session, &target_ids, feat_grid, preset, params_override);
 
         let mut all_matches = Vec::new();
-        if !use_sahi {
+
+        // 1) Full-frame branch for large objects (avoids scale/context distortion from SAHI tiles)
+        if !full_ids.is_empty() {
             let (input_t, _) = engine.preprocess_dynamic_image(dyn_img.clone())?;
             let fpn_feats = model.encode_image(&input_t)?;
             let dino_grid = match dinov3 {
@@ -1789,24 +2047,30 @@ impl AutoLabelSessionManager {
             };
             let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
 
-            for obj_id in &target_ids {
-                if let Some(labeler) = session.labelers.get(obj_id) {
-                    let mut items = labeler.predict_with_feats(
+            for &obj_id in &full_ids {
+                if let Some(labeler) = session.labelers.get(&obj_id) {
+                    let eff_params = labeler.params.resolve_effective(preset, params_override);
+                    let mut items = labeler.predict_with_feats_scaled_params(
                         model,
                         osnet,
                         dyn_img,
                         &fpn_feats,
                         dense_feat,
-                        *obj_id,
+                        obj_id,
+                        (1.0, 1.0),
+                        &eff_params,
                     )?;
                     for m in &mut items {
-                        m.detection.instance_id = Some(*obj_id);
-                        m.detection.mask.instance_id = Some(*obj_id);
+                        m.detection.instance_id = Some(obj_id);
+                        m.detection.mask.instance_id = Some(obj_id);
                     }
                     all_matches.extend(items);
                 }
             }
-        } else {
+        }
+
+        // 2) Adaptive SAHI branch exclusively for small objects
+        if !sahi_ids.is_empty() {
             let (full_w, full_h) = (dyn_img.width(), dyn_img.height());
             let tiles = Self::compute_sahi_tiles(
                 full_w,
@@ -1819,9 +2083,11 @@ impl AutoLabelSessionManager {
             info!(
                 tiles = tiles.len(),
                 sahi_grid,
+                sahi_objects = sahi_ids.len(),
+                full_objects = full_ids.len(),
                 full_w,
                 full_h,
-                "running Adaptive SAHI + SLIC-Guided AutoLabel"
+                "running per-object Adaptive SAHI + SLIC-Guided AutoLabel"
             );
 
             for tile in tiles {
@@ -1836,9 +2102,10 @@ impl AutoLabelSessionManager {
                 let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
                 let scale_to_tile = (full_w as f32 / tw as f32, full_h as f32 / th as f32);
 
-                for &obj_id in &target_ids {
+                for &obj_id in &sahi_ids {
                     if let Some(labeler) = session.labelers.get(&obj_id) {
-                        let items = labeler.predict_with_feats_scaled(
+                        let eff_params = labeler.params.resolve_effective(preset, params_override);
+                        let items = labeler.predict_with_feats_scaled_params(
                             model,
                             osnet,
                             &tile_img,
@@ -1846,8 +2113,16 @@ impl AutoLabelSessionManager {
                             dense_feat,
                             obj_id,
                             scale_to_tile,
+                            &eff_params,
                         )?;
-                        let ref_sig = labeler.gallery.first();
+                        let (mean_ref_w, mean_ref_h) = if labeler.gallery.is_empty() {
+                            (0.0, 0.0)
+                        } else {
+                            let n = labeler.gallery.len() as f32;
+                            let sw: f32 = labeler.gallery.iter().map(|s| s.ref_w_px).sum();
+                            let sh: f32 = labeler.gallery.iter().map(|s| s.ref_h_px).sum();
+                            (sw / n, sh / n)
+                        };
                         for mut m in items {
                             // Border-aware penalty: slightly demote boxes clipped on an internal tile edge
                             // so intact detections from the overlapping neighbor tile win Global NMS.
@@ -1858,15 +2133,13 @@ impl AutoLabelSessionManager {
                                 || (tx0 + tw < full_w && m.detection.bbox.x1 >= tmw - eps)
                                 || (ty0 > 0 && m.detection.bbox.y0 <= eps)
                                 || (ty0 + th < full_h && m.detection.bbox.y1 >= tmh - eps);
-                            if touch_internal_edge {
-                                if let Some(sig) = ref_sig {
-                                    let bw_px =
-                                        (m.detection.bbox.x1 - m.detection.bbox.x0) * tw as f32 / tmw;
-                                    let bh_px =
-                                        (m.detection.bbox.y1 - m.detection.bbox.y0) * th as f32 / tmh;
-                                    if bw_px < sig.ref_w_px * 0.75 || bh_px < sig.ref_h_px * 0.75 {
-                                        m.s_final *= 0.88;
-                                    }
+                            if touch_internal_edge && mean_ref_w > 0.0 && mean_ref_h > 0.0 {
+                                let bw_px =
+                                    (m.detection.bbox.x1 - m.detection.bbox.x0) * tw as f32 / tmw;
+                                let bh_px =
+                                    (m.detection.bbox.y1 - m.detection.bbox.y0) * th as f32 / tmh;
+                                if bw_px < mean_ref_w * 0.75 || bh_px < mean_ref_h * 0.75 {
+                                    m.s_final *= 0.88;
                                 }
                             }
                             let mut remapped = Self::remap_tile_match(
@@ -1903,5 +2176,160 @@ impl AutoLabelSessionManager {
             }
         }
         Ok(resolved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Mask;
+
+    fn make_sig(
+        proto_fpn: Vec<f32>,
+        bg_protos: Vec<Vec<f32>>,
+        proto_reid: Vec<f32>,
+        ref_w_px: f32,
+        ref_h_px: f32,
+        img_w: f32,
+        img_h: f32,
+    ) -> ExemplarSignature {
+        let w_norm = ref_w_px / img_w;
+        let h_norm = ref_h_px / img_h;
+        ExemplarSignature {
+            proto_fpn,
+            bg_protos,
+            proto_reid,
+            area_norm: w_norm * h_norm,
+            w_norm,
+            h_norm,
+            ref_w_px,
+            ref_h_px,
+        }
+    }
+
+    #[test]
+    fn test_occlusion_preset_and_override() {
+        let base = AutoLabelParams::default();
+        let occ = base.resolve_effective(Some(AutoLabelPreset::Occlusion), None);
+        assert!((occ.l2_relative_margin - 0.25).abs() < 1e-6);
+        assert!((occ.l2_min_reid_cosine - 0.42).abs() < 1e-6);
+        assert!((occ.l2_accept_threshold - 0.58).abs() < 1e-6);
+        assert!((occ.w_scale - 0.10).abs() < 1e-6);
+        assert!(((occ.w_fpn + occ.w_reid + occ.w_scale) - 1.0).abs() < 1e-6);
+
+        let ov = AutoLabelParamsOverride {
+            l2_accept_threshold: Some(0.55),
+            sahi_force: Some(true),
+            ..Default::default()
+        };
+        let eff = base.resolve_effective(Some(AutoLabelPreset::Occlusion), Some(&ov));
+        assert!((eff.l2_accept_threshold - 0.55).abs() < 1e-6);
+        assert!(eff.sahi_force);
+        // Base params must remain untouched
+        assert!((base.l2_accept_threshold - 0.65).abs() < 1e-6);
+        assert!(!base.sahi_force);
+    }
+
+    #[test]
+    fn test_multishot_gallery_max_similarity() {
+        let mut lbl = OneShotAutoLabeler::new(AutoLabelParams::default());
+        lbl.gallery.push(make_sig(
+            vec![1.0, 0.0, 0.0],
+            vec![vec![0.0, 0.0, 1.0]],
+            vec![1.0, 0.0],
+            100.0,
+            184.0,
+            1920.0,
+            1080.0,
+        ));
+        lbl.gallery.push(make_sig(
+            vec![0.0, 1.0, 0.0],
+            vec![vec![0.0, 0.0, 1.0]],
+            vec![0.0, 1.0],
+            120.0,
+            200.0,
+            1920.0,
+            1080.0,
+        ));
+
+        // Candidate matching 2nd exemplar (different angle) gets full 1.0 similarity
+        let (s_fpn, s_bg, has_bg) = lbl.score_fpn_gallery(&[0.0, 1.0, 0.0]);
+        assert!((s_fpn - 1.0).abs() < 1e-6);
+        assert!(s_bg.abs() < 1e-6);
+        assert!(has_bg);
+
+        let s_reid = lbl.score_reid_gallery(&[0.0, 1.0]);
+        assert!((s_reid - 1.0).abs() < 1e-6);
+
+        // Scale matching 2nd exemplar area gets 1.0
+        let area2 = (120.0 / 1920.0) * (200.0 / 1080.0);
+        let s_scale = lbl.score_scale_gallery(area2, (1.0, 1.0));
+        assert!((s_scale - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_per_object_sahi_partition() {
+        let mut session = AutoLabelSession::new();
+        // Object 0: cuc-lanh (large: 400x300 on 1920x1080 -> 13.3 x 17.8 cells on 64x64 grid)
+        let mut big = OneShotAutoLabeler::new(AutoLabelParams::default());
+        big.gallery.push(make_sig(
+            vec![1.0, 0.0],
+            vec![],
+            vec![1.0, 0.0],
+            400.0,
+            300.0,
+            1920.0,
+            1080.0,
+        ));
+        session.labelers.insert(0, big);
+
+        // Object 1: dau-do (small: 100x184 on 1920x1080 -> 3.33 x 10.9 cells < 5.0)
+        let mut small = OneShotAutoLabeler::new(AutoLabelParams::default());
+        small.gallery.push(make_sig(
+            vec![0.0, 1.0],
+            vec![],
+            vec![0.0, 1.0],
+            100.0,
+            184.0,
+            1920.0,
+            1080.0,
+        ));
+        session.labelers.insert(1, small);
+
+        let (full_ids, sahi_ids, sahi_grid, max_w, max_h) =
+            AutoLabelSessionManager::partition_sahi_targets(&session, &[0, 1], 64.0, None, None);
+        assert_eq!(full_ids, vec![0]);
+        assert_eq!(sahi_ids, vec![1]);
+        assert_eq!(sahi_grid, 2);
+        assert!((max_w - 100.0).abs() < 1e-3);
+        assert!((max_h - 184.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_detection_bbox_px_scaling() {
+        let det = Detection {
+            bbox: BoundingBox {
+                x0: 32.0,
+                y0: 64.0,
+                x1: 64.0,
+                y1: 128.0,
+            },
+            score: 0.9,
+            iou_score: 0.88,
+            instance_id: Some(1),
+            mask: Mask {
+                width: 256,
+                height: 256,
+                iou_score: 0.88,
+                obj_score: 0.95,
+                instance_id: Some(1),
+                data: Vec::new(),
+            },
+        };
+        let px = det.bbox_px(1920, 1080);
+        assert!((px.x0 - 240.0).abs() < 1e-3);
+        assert!((px.y0 - 270.0).abs() < 1e-3);
+        assert!((px.x1 - 480.0).abs() < 1e-3);
+        assert!((px.y1 - 540.0).abs() < 1e-3);
     }
 }

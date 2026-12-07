@@ -11,8 +11,8 @@ pub mod tracker;
 pub mod types;
 
 pub use autolabel::{
-    AutoLabelMatch, AutoLabelParams, AutoLabelSession, AutoLabelSessionManager, EnrollExemplar,
-    ExemplarSignature, OneShotAutoLabeler,
+    AutoLabelMatch, AutoLabelParams, AutoLabelParamsOverride, AutoLabelPreset, AutoLabelSession,
+    AutoLabelSessionManager, EnrollExemplar, ExemplarSignature, OneShotAutoLabeler,
 };
 pub use config::EdgeTamConfig;
 pub use dinov3::{DinoV3Config, DinoV3VitS16};
