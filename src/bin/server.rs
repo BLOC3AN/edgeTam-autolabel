@@ -305,6 +305,8 @@ struct AutoLabelMatchDto {
     s_fpn: f32,
     s_bg: f32,
     s_reid: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    s_crop: Option<f32>,
     s_final: f32,
 }
 
@@ -753,6 +755,7 @@ async fn autolabel_predict(
             s_fpn: m.s_fpn,
             s_bg: m.s_bg,
             s_reid: m.s_reid,
+            s_crop: m.s_crop,
             s_final: m.s_final,
         });
     }

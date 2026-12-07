@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use candle_core::Tensor;
@@ -8,7 +8,7 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use crate::dinov3::DinoV3VitS16;
+use crate::dinov3::{DinoV3PoolMode, DinoV3VitS16};
 use crate::engine::EdgeTamEngine;
 use crate::error::{EdgeTamError, Result};
 use crate::osnet::{MaskCropper, OsNetInt8};
@@ -52,6 +52,14 @@ pub struct AutoLabelParams {
     pub w_fpn: f32,
     pub w_reid: f32,
     pub w_scale: f32,
+
+    // ── BBox Tightening & Layer 3: Crop-level DINOv3 verification ────────
+    pub bbox_tighten: bool,
+    pub bbox_trim_density: f32,
+    pub l3_crop_verify: bool,
+    pub l3_min_crop_cosine: f32,
+    pub l3_crop_input_size: usize,
+    pub w_crop: f32,
 }
 
 impl Default for AutoLabelParams {
@@ -90,6 +98,14 @@ impl Default for AutoLabelParams {
             w_fpn: 0.50,
             w_reid: 0.35,
             w_scale: 0.15,
+
+            // BBox Tightening & Layer 3: Crop-level DINOv3 verification
+            bbox_tighten: true,
+            bbox_trim_density: 0.12,
+            l3_crop_verify: true,
+            l3_min_crop_cosine: 0.58,
+            l3_crop_input_size: 224,
+            w_crop: 0.35,
         }
     }
 }
@@ -119,6 +135,12 @@ pub struct AutoLabelParamsOverride {
     pub sahi_auto: Option<bool>,
     pub sahi_force: Option<bool>,
     pub sahi_grid: Option<usize>,
+    pub bbox_tighten: Option<bool>,
+    pub bbox_trim_density: Option<f32>,
+    pub l3_crop_verify: Option<bool>,
+    pub l3_min_crop_cosine: Option<f32>,
+    pub l3_crop_input_size: Option<usize>,
+    pub w_crop: Option<f32>,
 }
 
 impl AutoLabelParams {
@@ -140,6 +162,7 @@ impl AutoLabelParams {
                 self.w_fpn = d.w_fpn;
                 self.w_reid = d.w_reid;
                 self.w_scale = d.w_scale;
+                self.l3_min_crop_cosine = d.l3_min_crop_cosine;
             }
             AutoLabelPreset::Occlusion => {
                 self.l2_relative_margin = 0.20;
@@ -148,6 +171,7 @@ impl AutoLabelParams {
                 self.w_fpn = 0.55;
                 self.w_reid = 0.35;
                 self.w_scale = 0.10;
+                self.l3_min_crop_cosine = 0.52;
             }
         }
     }
@@ -196,6 +220,24 @@ impl AutoLabelParams {
         if let Some(v) = ov.sahi_grid {
             self.sahi_grid = v;
         }
+        if let Some(v) = ov.bbox_tighten {
+            self.bbox_tighten = v;
+        }
+        if let Some(v) = ov.bbox_trim_density {
+            self.bbox_trim_density = v;
+        }
+        if let Some(v) = ov.l3_crop_verify {
+            self.l3_crop_verify = v;
+        }
+        if let Some(v) = ov.l3_min_crop_cosine {
+            self.l3_min_crop_cosine = v;
+        }
+        if let Some(v) = ov.l3_crop_input_size {
+            self.l3_crop_input_size = v;
+        }
+        if let Some(v) = ov.w_crop {
+            self.w_crop = v;
+        }
     }
 
     /// Return an effective copy of `self` with optional `preset` and `override` applied.
@@ -228,6 +270,7 @@ pub struct ExemplarSignature {
     pub proto_fpn: Vec<f32>,
     pub bg_protos: Vec<Vec<f32>>,
     pub proto_reid: Vec<f32>,
+    pub proto_dino_crop: Option<Vec<f32>>,
     pub area_norm: f32,
     pub w_norm: f32,
     pub h_norm: f32,
@@ -242,6 +285,8 @@ pub struct AutoLabelMatch {
     pub s_fpn: f32,
     pub s_bg: f32,
     pub s_reid: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s_crop: Option<f32>,
     pub s_final: f32,
 }
 
@@ -786,6 +831,7 @@ impl OneShotAutoLabeler {
             proto_fpn,
             bg_protos,
             proto_reid,
+            proto_dino_crop: None,
             area_norm,
             w_norm,
             h_norm,
@@ -913,6 +959,249 @@ impl OneShotAutoLabeler {
             }
         }
         best
+    }
+
+    /// Returns `true` if at least one exemplar in `self.gallery` has a Layer 3 DINOv3 crop embedding.
+    pub fn has_dino_crop_gallery(&self) -> bool {
+        self.gallery.iter().any(|s| s.proto_dino_crop.is_some())
+    }
+
+    /// Maximum Layer 3 DINOv3 crop cosine similarity across all enrolled exemplars in `self.gallery`.
+    pub fn score_dino_crop_gallery(&self, cand_crop: &[f32]) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for sig in &self.gallery {
+            if let Some(ref proto) = sig.proto_dino_crop {
+                let s = Self::cosine(cand_crop, proto);
+                best = Some(best.map_or(s, |b| b.max(s)));
+            }
+        }
+        best
+    }
+
+    /// Extract a foreground-masked (background = ImageNet mean) DINOv3 crop embedding at `input_size x input_size`.
+    pub fn extract_dino_crop_embedding(
+        dinov3: &DinoV3VitS16,
+        dyn_img: &DynamicImage,
+        det: &Detection,
+        input_size: usize,
+    ) -> Result<Vec<f32>> {
+        let sz = if input_size == 336 { 336 } else { 224 };
+        let px_box = det.bbox_px(dyn_img.width(), dyn_img.height());
+        let (crop_t, _) = MaskCropper::extract_masked_crop(
+            dyn_img,
+            &px_box,
+            &det.mask.data,
+            det.mask.width,
+            det.mask.height,
+            sz,
+            sz,
+            &dinov3.device,
+        )?;
+        dinov3.forward_embedding(&crop_t, DinoV3PoolMode::ClsPatch)
+    }
+
+    /// Tighten a binary detection mask and its bbox:
+    /// 1. Morphological opening (`erode(1px) -> largest connected component -> dilate(1px) & orig`)
+    ///    to sever thin 1-2px wires/protrusions and remove disconnected speckles.
+    /// 2. Projection-profile edge trimming along X/Y to strip sparse outer rows/columns
+    ///    (capped at 20% per side so real object parts are never over-cropped).
+    /// Returns `true` if `det.bbox` was updated from non-empty foreground pixels.
+    pub fn tighten_mask_and_bbox(det: &mut Detection, min_edge_density: f32) -> bool {
+        let mw = det.mask.width as usize;
+        let mh = det.mask.height as usize;
+        if mw == 0 || mh == 0 || det.mask.data.len() != mw * mh {
+            return false;
+        }
+        let orig = &det.mask.data;
+        let total = mw * mh;
+
+        // 1) 4-neighbor 1px erosion
+        let mut eroded = vec![0u8; total];
+        let mut eroded_cnt = 0usize;
+        for y in 0..mh {
+            for x in 0..mw {
+                let idx = y * mw + x;
+                if orig[idx] == 0 {
+                    continue;
+                }
+                let has_up = y > 0 && orig[idx - mw] > 0;
+                let has_dn = y + 1 < mh && orig[idx + mw] > 0;
+                let has_lt = x > 0 && orig[idx - 1] > 0;
+                let has_rt = x + 1 < mw && orig[idx + 1] > 0;
+                if has_up && has_dn && has_lt && has_rt {
+                    eroded[idx] = 255;
+                    eroded_cnt += 1;
+                }
+            }
+        }
+
+        // Keep largest connected component of `source` (eroded if >=4 px survive, else original)
+        let (source, do_dilate) = if eroded_cnt >= 4 {
+            (&eroded, true)
+        } else {
+            (orig, false)
+        };
+
+        let mut visited = vec![false; total];
+        let mut best_comp: Vec<usize> = Vec::new();
+        let mut queue = VecDeque::new();
+        for start in 0..total {
+            if source[start] == 0 || visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            queue.push_back(start);
+            let mut comp = Vec::new();
+            while let Some(idx) = queue.pop_front() {
+                comp.push(idx);
+                let x = idx % mw;
+                let y = idx / mw;
+                let nbrs = [
+                    (x > 0).then(|| idx - 1),
+                    (x + 1 < mw).then(|| idx + 1),
+                    (y > 0).then(|| idx - mw),
+                    (y + 1 < mh).then(|| idx + mw),
+                ];
+                for n in nbrs.into_iter().flatten() {
+                    if source[n] > 0 && !visited[n] {
+                        visited[n] = true;
+                        queue.push_back(n);
+                    }
+                }
+            }
+            if comp.len() > best_comp.len() {
+                best_comp = comp;
+            }
+        }
+
+        if best_comp.is_empty() {
+            return false;
+        }
+
+        let mut cleaned = vec![0u8; total];
+        if do_dilate {
+            for idx in best_comp {
+                cleaned[idx] = 255;
+                let x = idx % mw;
+                let y = idx / mw;
+                if x > 0 && orig[idx - 1] > 0 {
+                    cleaned[idx - 1] = 255;
+                }
+                if x + 1 < mw && orig[idx + 1] > 0 {
+                    cleaned[idx + 1] = 255;
+                }
+                if y > 0 && orig[idx - mw] > 0 {
+                    cleaned[idx - mw] = 255;
+                }
+                if y + 1 < mh && orig[idx + mw] > 0 {
+                    cleaned[idx + mw] = 255;
+                }
+            }
+        } else {
+            for idx in best_comp {
+                cleaned[idx] = orig[idx];
+            }
+        }
+
+        // 2) Projection profile trimming along X and Y within cleaned mask bounds
+        let (mut x0, mut y0, mut x1, mut y1) = (mw, mh, 0usize, 0usize);
+        for (idx, &v) in cleaned.iter().enumerate() {
+            if v > 0 {
+                let x = idx % mw;
+                let y = idx / mw;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if x0 > x1 || y0 > y1 {
+            return false;
+        }
+
+        let dens = min_edge_density.clamp(0.0, 0.35);
+        if dens > 0.0 && (x1 - x0 + 1) >= 6 && (y1 - y0 + 1) >= 6 {
+            let span_w = x1 - x0 + 1;
+            let span_h = y1 - y0 + 1;
+            let mut col_cnt = vec![0usize; span_w];
+            let mut row_cnt = vec![0usize; span_h];
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if cleaned[y * mw + x] > 0 {
+                        col_cnt[x - x0] += 1;
+                        row_cnt[y - y0] += 1;
+                    }
+                }
+            }
+            let max_col = *col_cnt.iter().max().unwrap_or(&0) as f32;
+            let max_row = *row_cnt.iter().max().unwrap_or(&0) as f32;
+            let col_thr = max_col * dens;
+            let row_thr = max_row * dens;
+            let max_trim_x = span_w / 5;
+            let max_trim_y = span_h / 5;
+
+            let mut trim_l = 0usize;
+            while trim_l < max_trim_x && x0 + trim_l < x1 && (col_cnt[trim_l] as f32) < col_thr {
+                trim_l += 1;
+            }
+            let mut trim_r = 0usize;
+            while trim_r < max_trim_x
+                && x1 > x0 + trim_l + trim_r
+                && (col_cnt[span_w - 1 - trim_r] as f32) < col_thr
+            {
+                trim_r += 1;
+            }
+            let mut trim_t = 0usize;
+            while trim_t < max_trim_y && y0 + trim_t < y1 && (row_cnt[trim_t] as f32) < row_thr {
+                trim_t += 1;
+            }
+            let mut trim_b = 0usize;
+            while trim_b < max_trim_y
+                && y1 > y0 + trim_t + trim_b
+                && (row_cnt[span_h - 1 - trim_b] as f32) < row_thr
+            {
+                trim_b += 1;
+            }
+
+            let nx0 = x0 + trim_l;
+            let nx1 = x1 - trim_r;
+            let ny0 = y0 + trim_t;
+            let ny1 = y1 - trim_b;
+            if nx0 > x0 || nx1 < x1 || ny0 > y0 || ny1 < y1 {
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        if x < nx0 || x > nx1 || y < ny0 || y > ny1 {
+                            cleaned[y * mw + x] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (mut fx0, mut fy0, mut fx1, mut fy1) = (mw, mh, 0usize, 0usize);
+        let mut any_fg = false;
+        for (idx, &v) in cleaned.iter().enumerate() {
+            if v > 0 {
+                let x = idx % mw;
+                let y = idx / mw;
+                fx0 = fx0.min(x);
+                fy0 = fy0.min(y);
+                fx1 = fx1.max(x);
+                fy1 = fy1.max(y);
+                any_fg = true;
+            }
+        }
+        if !any_fg {
+            return false;
+        }
+        det.mask.data = cleaned;
+        det.bbox = BoundingBox {
+            x0: fx0 as f32,
+            y0: fy0 as f32,
+            x1: (fx1 + 1) as f32,
+            y1: (fy1 + 1) as f32,
+        };
+        true
     }
 
     /// Returns true if this object requires Adaptive SAHI tiling given `feat_grid` and effective `params`.
@@ -1605,6 +1894,7 @@ impl OneShotAutoLabeler {
                     s_fpn,
                     s_bg,
                     s_reid,
+                    s_crop: None,
                     s_final,
                 });
             }
@@ -1809,7 +2099,7 @@ impl AutoLabelSessionManager {
                     append,
                     "using Scale-Matched SAHI Enroll for small exemplar"
                 );
-                let tile_det = labeler.enroll_with_feats(
+                let mut tile_det = labeler.enroll_with_feats(
                     model,
                     osnet,
                     &tile_img,
@@ -1820,12 +2110,32 @@ impl AutoLabelSessionManager {
                     &local_neg,
                     append,
                 )?;
+                if labeler.params.bbox_tighten {
+                    OneShotAutoLabeler::tighten_mask_and_bbox(
+                        &mut tile_det,
+                        labeler.params.bbox_trim_density,
+                    );
+                }
+
+                let crop_emb = match dinov3 {
+                    Some(d) => Some(OneShotAutoLabeler::extract_dino_crop_embedding(
+                        d,
+                        &tile_img,
+                        &tile_det,
+                        labeler.params.l3_crop_input_size,
+                    )?),
+                    None => None,
+                };
 
                 // Normalize newly enrolled signature geometry back to full-image proportions
                 if let Some(sig) = labeler.gallery.last_mut() {
+                    let tight_tile_px = tile_det.bbox_px(tile_img.width(), tile_img.height());
+                    sig.ref_w_px = (tight_tile_px.x1 - tight_tile_px.x0).max(1.0);
+                    sig.ref_h_px = (tight_tile_px.y1 - tight_tile_px.y0).max(1.0);
                     sig.w_norm = sig.ref_w_px / fw;
                     sig.h_norm = sig.ref_h_px / fh;
                     sig.area_norm = sig.w_norm * sig.h_norm;
+                    sig.proto_dino_crop = crop_emb;
                 }
 
                 // Remap returned exemplar detection back to full-image mask coords
@@ -1835,6 +2145,7 @@ impl AutoLabelSessionManager {
                     s_fpn: 1.0,
                     s_bg: 0.0,
                     s_reid: 1.0,
+                    s_crop: None,
                     s_final: 1.0,
                 };
                 Self::remap_tile_match(
@@ -1861,7 +2172,7 @@ impl AutoLabelSessionManager {
                     }
                 };
                 let dense_feat = dino_grid.as_ref().unwrap_or(&fpn_feats[2]);
-                labeler.enroll_with_feats(
+                let mut full_det = labeler.enroll_with_feats(
                     model,
                     osnet,
                     dyn_img,
@@ -1871,7 +2182,25 @@ impl AutoLabelSessionManager {
                     &item.pos_points,
                     &item.neg_points,
                     append,
-                )?
+                )?;
+                if labeler.params.bbox_tighten {
+                    OneShotAutoLabeler::tighten_mask_and_bbox(
+                        &mut full_det,
+                        labeler.params.bbox_trim_density,
+                    );
+                }
+                if let Some(d) = dinov3 {
+                    let crop_emb = OneShotAutoLabeler::extract_dino_crop_embedding(
+                        d,
+                        dyn_img,
+                        &full_det,
+                        labeler.params.l3_crop_input_size,
+                    )?;
+                    if let Some(sig) = labeler.gallery.last_mut() {
+                        sig.proto_dino_crop = Some(crop_emb);
+                    }
+                }
+                full_det
             };
 
             det.instance_id = Some(obj_id);
@@ -2222,7 +2551,50 @@ impl AutoLabelSessionManager {
                 resolved.push(m);
             }
         }
-        Ok(resolved)
+
+        // BBox Tightening + Layer 3 Crop-level DINOv3 verification on surviving candidates
+        let mut verified_l3: Vec<AutoLabelMatch> = Vec::with_capacity(resolved.len());
+        for mut m in resolved {
+            let Some(labeler) = session.labelers.get(&m.object_id) else {
+                continue;
+            };
+            let eff_params = labeler.params.resolve_effective(preset, params_override);
+            if eff_params.bbox_tighten {
+                OneShotAutoLabeler::tighten_mask_and_bbox(
+                    &mut m.detection,
+                    eff_params.bbox_trim_density,
+                );
+            }
+            if eff_params.l3_crop_verify && labeler.has_dino_crop_gallery() {
+                if let Some(dino) = dinov3 {
+                    let cand_crop = OneShotAutoLabeler::extract_dino_crop_embedding(
+                        dino,
+                        dyn_img,
+                        &m.detection,
+                        eff_params.l3_crop_input_size,
+                    )?;
+                    let s_crop = labeler.score_dino_crop_gallery(&cand_crop).unwrap_or(0.0);
+                    if s_crop < eff_params.l3_min_crop_cosine {
+                        debug!(
+                            object_id = m.object_id,
+                            s_l2 = m.s_final,
+                            s_crop,
+                            threshold = eff_params.l3_min_crop_cosine,
+                            "rejected candidate at Layer 3 DINOv3 crop verification"
+                        );
+                        continue;
+                    }
+                    let w_crop = eff_params.w_crop.clamp(0.0, 1.0);
+                    m.s_crop = Some(s_crop);
+                    m.s_final = (1.0 - w_crop) * m.s_final + w_crop * s_crop;
+                }
+            }
+            verified_l3.push(m);
+        }
+
+        verified_l3.sort_by(|a, b| b.s_final.total_cmp(&a.s_final));
+        let final_matches = Self::filter_global_relative_margin(verified_l3, &margins_by_obj);
+        Ok(final_matches)
     }
 
     /// Filter merged matches across all SAHI tiles and full-frame predictions using each object's
@@ -2272,6 +2644,7 @@ mod tests {
             proto_fpn,
             bg_protos,
             proto_reid,
+            proto_dino_crop: None,
             area_norm: w_norm * h_norm,
             w_norm,
             h_norm,
@@ -2362,6 +2735,7 @@ mod tests {
             s_fpn: s_final,
             s_bg: 0.2,
             s_reid: s_final,
+            s_crop: None,
             s_final,
         };
         let matches = vec![
@@ -2479,5 +2853,87 @@ mod tests {
         assert!((px.y0 - 270.0).abs() < 1e-3);
         assert!((px.x1 - 480.0).abs() < 1e-3);
         assert!((px.y1 - 540.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_tighten_mask_and_bbox_removes_thin_wire_and_speckle() {
+        let mw = 32usize;
+        let mh = 32usize;
+        let mut data = vec![0u8; mw * mh];
+        // Main compact body: [10..20) x [10..20)
+        for y in 10..20 {
+            for x in 10..20 {
+                data[y * mw + x] = 255;
+            }
+        }
+        // Thin 1px horizontal wire sticking out to x=28 (must be severed by 1px opening)
+        for x in 20..28 {
+            data[15 * mw + x] = 255;
+        }
+        // Disconnected speckle at (2, 2)
+        data[2 * mw + 2] = 255;
+
+        let mut det = Detection {
+            bbox: BoundingBox {
+                x0: 2.0,
+                y0: 2.0,
+                x1: 28.0,
+                y1: 20.0,
+            },
+            score: 0.9,
+            iou_score: 0.85,
+            instance_id: Some(1),
+            mask: Mask {
+                width: mw as u32,
+                height: mh as u32,
+                iou_score: 0.85,
+                obj_score: 0.9,
+                instance_id: Some(1),
+                data,
+            },
+        };
+
+        let updated = OneShotAutoLabeler::tighten_mask_and_bbox(&mut det, 0.12);
+        assert!(updated);
+        assert!((det.bbox.x0 - 10.0).abs() < 1e-3);
+        assert!((det.bbox.y0 - 10.0).abs() < 1e-3);
+        assert!((det.bbox.x1 - 20.0).abs() < 1e-3);
+        assert!((det.bbox.y1 - 20.0).abs() < 1e-3);
+        assert_eq!(det.mask.data[2 * mw + 2], 0);
+        assert_eq!(det.mask.data[15 * mw + 25], 0);
+    }
+
+    #[test]
+    fn test_layer3_dino_crop_gallery_scoring() {
+        let mut lbl = OneShotAutoLabeler::new(AutoLabelParams::default());
+        assert!(!lbl.has_dino_crop_gallery());
+        let mut sig0 = make_sig(
+            vec![1.0, 0.0],
+            vec![],
+            vec![1.0, 0.0],
+            100.0,
+            184.0,
+            1920.0,
+            1080.0,
+        );
+        sig0.proto_dino_crop = Some(vec![1.0, 0.0, 0.0]);
+        let mut sig1 = make_sig(
+            vec![0.0, 1.0],
+            vec![],
+            vec![0.0, 1.0],
+            100.0,
+            184.0,
+            1920.0,
+            1080.0,
+        );
+        sig1.proto_dino_crop = Some(vec![0.0, 1.0, 0.0]);
+        lbl.gallery.push(sig0);
+        lbl.gallery.push(sig1);
+        assert!(lbl.has_dino_crop_gallery());
+
+        let s_match = lbl.score_dino_crop_gallery(&[0.0, 0.96, 0.28]).unwrap();
+        let s_noise = lbl.score_dino_crop_gallery(&[0.0, 0.0, 1.0]).unwrap();
+        assert!(s_match >= lbl.params.l3_min_crop_cosine);
+        assert!(s_noise < lbl.params.l3_min_crop_cosine);
     }
 }
