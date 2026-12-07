@@ -6,6 +6,7 @@ dataset/
 labels*/
 examples/
 tests/
+.forgejo/
 .git/
 .env
 *.log

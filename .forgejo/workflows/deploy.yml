@@ -1,0 +1,96 @@
+name: Build & Deploy EdgeTAM Server
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      gpu_id:
+        description: "NVIDIA GPU index on server"
+        required: false
+        default: "0"
+      cuda_compute_cap:
+        description: "CUDA Compute Capability (RTX 3060 = 86)"
+        required: false
+        default: "86"
+      server_bind_host:
+        description: "Host IP to bind port 8091 (127.0.0.1 or 100.109.54.207)"
+        required: false
+        default: "127.0.0.1"
+
+concurrency:
+  group: deploy-edgetam-server
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_NAME: edgetam-autolabel
+      IMAGE_TAG: cuda12.6
+      MODELS_DIR: /opt/edgetam/models
+      GPU_ID: ${{ inputs.gpu_id || vars.GPU_ID || '0' }}
+      CUDA_COMPUTE_CAP: ${{ inputs.cuda_compute_cap || vars.CUDA_COMPUTE_CAP || '86' }}
+      SERVER_BIND_HOST: ${{ inputs.server_bind_host || vars.SERVER_BIND_HOST || '127.0.0.1' }}
+      SERVER_PORT: ${{ vars.SERVER_PORT || '8091' }}
+      EDGETAM_IMG_SIZE: ${{ vars.EDGETAM_IMG_SIZE || '1024' }}
+      DINOV3_MODEL_PATH: ${{ vars.DINOV3_MODEL_PATH || '/app/models/dinov3_vits16.safetensors' }}
+      SESSION_TTL_SECS: ${{ vars.SESSION_TTL_SECS || '1800' }}
+      RUST_LOG: ${{ vars.RUST_LOG || 'info' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Docker CLI, Buildx & Compose v2
+        run: |
+          if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            install -m 0755 -d /etc/apt/keyrings
+            curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+            chmod a+r /etc/apt/keyrings/docker.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+              > /etc/apt/sources.list.d/docker.list
+            apt-get update
+            apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin docker-compose-plugin
+          fi
+          docker --version
+          docker buildx version
+          docker compose version
+
+      - name: Build minimal CUDA 12.6 Docker image
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "Building ${IMAGE_NAME}:${IMAGE_TAG} (sha-${SHORT_SHA}, CC=${CUDA_COMPUTE_CAP})..."
+          docker buildx build \
+            --load \
+            --build-arg "CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}" \
+            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            -t "${IMAGE_NAME}:sha-${SHORT_SHA}" \
+            .
+          docker images "${IMAGE_NAME}" --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
+
+      - name: Deploy edgetam-server container
+        run: |
+          docker compose -p edgetam up -d --no-build --force-recreate --remove-orphans
+
+      - name: Verify container health
+        run: |
+          for i in $(seq 1 20); do
+            STATUS=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' edgetam-server 2>/dev/null || echo "missing")
+            echo "[check ${i}/20] edgetam-server status=${STATUS}"
+            if [ "${STATUS}" = "healthy" ]; then
+              docker logs edgetam-server --tail 20
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Container did not become healthy in time:"
+          docker logs edgetam-server --tail 50
+          exit 1
+
+      - name: Prune dangling images
+        if: always()
+        run: docker image prune -f
